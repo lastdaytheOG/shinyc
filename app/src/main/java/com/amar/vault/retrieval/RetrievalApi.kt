@@ -29,7 +29,7 @@ data class CandidateBudget(
  * [relaxEmptyFilter].
  */
 data class RetrievalTuning(
-    /** Substring/fuzzy rescore only the BM25+FTS candidates instead of scanning the corpus. */
+    /** Use indexed candidates when complete, with batched recovery for truncated or missing hits. */
     val candidateBounded: Boolean = VaultConfig.Retrieval.CANDIDATE_BOUNDED,
     /** Keep BM25/vector candidates in engine rank order after Room hydration. */
     val rankOrderHydration: Boolean = VaultConfig.Retrieval.RANK_ORDER_HYDRATION,
@@ -218,6 +218,8 @@ class MeaningScan(
 
 interface MeaningRetriever {
     val isReady: Boolean
+    /** One-time model and index loading, separate from the per-query scan deadline. */
+    suspend fun prepare() {}
     suspend fun scan(query: String, k: Int, only: ((String) -> Boolean)? = null): MeaningScan?
     fun isCurrent(row: VaultItem): Boolean = true
     fun clearCaches() {}

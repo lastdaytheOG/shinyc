@@ -192,6 +192,12 @@ interface VaultDao {
     """)
     fun searchFts(query: String): Flow<List<VaultItem>>
 
+    @Query("""
+        SELECT v.id FROM vault_items v JOIN vault_fts ON v.rowid = vault_fts.rowid
+        WHERE vault_fts MATCH :query LIMIT :limit
+    """)
+    suspend fun searchFtsIds(query: String, limit: Int): List<String>
+
     /**
      * Whether any stored text matches [match], a full-text expression: `"last work*"` asks for
      * the word "last" followed directly by a word beginning "work".
@@ -308,6 +314,9 @@ interface VaultDao {
 
     @Query("SELECT * FROM vault_items ORDER BY timestamp DESC, rowid ASC")
     suspend fun getAll(): List<VaultItem>
+
+    @Query("SELECT id FROM vault_items ORDER BY timestamp DESC, rowid ASC")
+    suspend fun idsInSnapshotOrder(): List<String>
 
     @Query("SELECT id FROM vault_items v WHERE v.timestamp BETWEEN :startMs AND :endMs AND NOT EXISTS (SELECT 1 FROM vault_metadata m WHERE m.vaultItemId = v.id AND m.type = 'DATE')")
     suspend fun undatedIdsInRange(startMs: Long, endMs: Long): List<String>

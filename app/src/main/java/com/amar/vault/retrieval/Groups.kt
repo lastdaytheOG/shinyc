@@ -13,30 +13,142 @@ object MeaningLane {
         onePerDocument: Boolean,
         gate: MeaningGate = MeaningGate(),
     ): MeaningResult {
-        if (scan.hits.isEmpty()) return MeaningResult(emptyList(), emptyList(), Verdict.NOTHING, scan.coverage, mean = scan.mean, deviation = scan.deviation)
-        val rows = scan.hits.map { it.rowId }.distinct().chunked(900)
-            .flatMap { repository.getByIds(it) }.associateBy { it.id }
-        var matches = scan.hits.mapNotNull { h ->
-            val row = rows[h.rowId] ?: return@mapNotNull null
-            if (!meaning.isCurrent(row)) return@mapNotNull null
-            if (only != null && !only(row)) return@mapNotNull null
-            MeaningMatch(row, h.score, h.margin, scan.standing(h.score))
+        val documents = HashMap<String, Document>()
+        // Filter before grouping. A stale or excluded page must never select the document
+        // or provide support for a weaker passage on another page.
+        for (batch in scan.hits.asSequence().filter { gate.candidate(it.score, it.margin) }.chunked(400)) {
+            val rows = repository.getByIds(batch.map { it.rowId }).associateBy { it.id }
+            for (hit in batch) {
+                val row = rows[hit.rowId] ?: continue
+                if (only != null && !only(row)) continue
+                if (!meaning.isCurrent(row)) continue
+                val key = if (onePerDocument) row.parentDocumentId ?: row.id else row.id
+                val evidence = gate.evidence(row.ocrText, hit) ?: continue
+                // Bound the number of full OCR rows kept alive during a broad search.
+                val doc = documents.getOrPut(key) { Document(documents.size < gate.limit) }
+                doc.add(hit, row, evidence)
+            }
         }
-        if (onePerDocument) matches = matches.distinctBy { it.item.parentDocumentId ?: it.item.id }
-        val shown = gate.keep(matches, scan.scanned)
-        return MeaningResult(shown, matches, gate.verdict(shown, scan.coverage), scan.coverage, mean = scan.mean, deviation = scan.deviation)
+        val ranked = documents.values.sortedWith(compareByDescending<Document> { it.rank }
+            .thenByDescending { it.best.score }.thenBy { it.best.rowId })
+        val closest = ranked.take(gate.limit)
+        // Only add a few nearby candidates when there is independent support for an answer.
+        val supported = ranked.any { it.supported }
+        val bestRank = ranked.firstOrNull()?.rank ?: 0f
+        val shown = ranked.asSequence().filterIndexed { place, doc ->
+            doc.strong || (supported && place < MeaningGate.SUPPLEMENT_LIMIT &&
+                doc.rank >= bestRank - MeaningGate.SUPPLEMENT_GAP)
+        }.take(gate.limit).toList()
+
+        // Only broad searches need a second read. Recheck rows that may have changed.
+        val missing = (closest + shown).filter { it.row == null }.associateBy { it.best.rowId }
+        for (batch in missing.keys.chunked(400)) {
+            for (row in repository.getByIds(batch)) {
+                if ((only == null || only(row)) && meaning.isCurrent(row)) missing[row.id]?.row = row
+            }
+        }
+        fun matches(docs: List<Document>) = docs.mapNotNull { doc ->
+            val hit = doc.best
+            doc.row?.let { MeaningMatch(it, hit.score, hit.margin, scan.standing(hit.score)) }
+        }
+        val results = matches(shown)
+        return MeaningResult(results, matches(closest), gate.verdict(results, scan.coverage), scan.coverage,
+            mean = scan.mean, deviation = scan.deviation)
+    }
+
+    private class Document(private val keepRow: Boolean) {
+        lateinit var best: MeaningHit
+        var row: VaultItem? = null
+        private var first = Float.NEGATIVE_INFINITY
+        private var second = Float.NEGATIVE_INFINITY
+        var strong = false
+        var supported = false
+
+        // Cap the advantage of a second passage regardless of document length.
+        val rank: Float get() = first + 0.5f * (second - MeaningGate.CANDIDATE_FLOOR).coerceIn(0f, 0.08f)
+
+        fun add(hit: MeaningHit, item: VaultItem, evidence: MeaningGate.Evidence) {
+            strong = strong || evidence.strong
+            supported = supported || evidence.supported
+            val score = evidence.rank
+            if (score > first || (score == first && hit.rowId < best.rowId)) {
+                second = first
+                first = score
+                best = hit
+                if (keepRow) row = item
+            } else if (score > second && hit.rowId != best.rowId) {
+                second = score
+            }
+        }
     }
 }
 
 class MeaningGate(
-    private val limit: Int = VaultConfig.Retrieval.MEANING_SHOWN,
+    val limit: Int = VaultConfig.Retrieval.MEANING_SHOWN,
+    query: String = "",
 ) {
-    fun keep(matches: List<MeaningMatch>, @Suppress("UNUSED_PARAMETER") scanned: Int = Int.MAX_VALUE): List<MeaningMatch> {
-        val passing = matches.filter {
-            it.score >= VaultConfig.Retrieval.MEANING_FIXED_SCORE &&
-                it.margin >= VaultConfig.Retrieval.MEANING_FIXED_MARGIN
+    companion object {
+        const val CANDIDATE_FLOOR = 0.25f
+        const val SUPPLEMENT_LIMIT = 5
+        const val SUPPLEMENT_GAP = 0.07f
+        private val FILLERS = setOf("how", "what", "when", "where", "which", "why", "who", "does", "do",
+            "show", "find", "give", "tell", "about", "using", "some", "from", "through", "have", "has",
+            "you", "your", "with", "over", "many", "every", "क्या", "कैसे", "क्यों", "कब", "wala", "kya", "kaise")
+        private fun mostlyHindi(text: String) = text.count { it in '\u0900'..'\u097f' } > text.length / 5
+        private fun stem(word: String) =
+            if (word.length > 4 && word.endsWith('s') && !word.endsWith("ss")) word.dropLast(1) else word
+    }
+
+    private val distinct = QueryWord.of(query.lowercase()).distinctBy { it.bare }.size
+    private val terms = KeywordWords.of(query).split(' ').filter {
+        it.length > 1 && !com.amar.vault.ResultWording.isSmall(it) && it !in FILLERS
+    }.mapTo(HashSet(), ::stem)
+    private val hindi = mostlyHindi(query)
+    private val descriptive = distinct >= 5 && terms.size >= 3
+    private val specificMargin = if (distinct >= 4)
+        VaultConfig.Retrieval.MEANING_DESCRIPTIVE_MARGIN else VaultConfig.Retrieval.MEANING_SPECIFIC_MARGIN
+
+    fun accepts(score: Float, margin: Float): Boolean =
+        (score >= VaultConfig.Retrieval.MEANING_FIXED_SCORE && margin >= VaultConfig.Retrieval.MEANING_FIXED_MARGIN) ||
+            (score >= VaultConfig.Retrieval.MEANING_MIN_SIMILARITY && margin >= specificMargin)
+
+    // Short generic text often scores highly for unrelated queries. Reward how much more
+    // precisely the query describes the passage than the model's generic prompts do.
+    fun strength(score: Float, margin: Float) = 0.4f * score + 0.6f * margin
+
+    fun candidate(score: Float, margin: Float) = accepts(score, margin) ||
+        (score >= 0.60f && strength(score, margin) >= CANDIDATE_FLOOR)
+
+    internal data class Evidence(val rank: Float, val strong: Boolean, val supported: Boolean)
+
+    internal fun evidence(text: String, hit: MeaningHit): Evidence? {
+        val words = KeywordWords.of(text)
+        val found = HashSet<String>()
+        for (word in words.splitToSequence(' ')) {
+            val key = stem(word)
+            if (key in terms && found.add(key) && found.size == 3) break
         }
-        return passing.sortedByDescending { it.score }.take(limit)
+
+        // A short caption may match the subject but miss the requested detail ("basketball
+        // rules" vs "players playing basketball"). Require specificity for partial matches.
+        val translation = hindi != mostlyHindi(text)
+        // A translation normally shares no terms, so use a smaller margin for short answers.
+        val captionMargin = if (translation) specificMargin * 0.5f else specificMargin
+        if (distinct < 5 && terms.size >= 2 && found.size < terms.size && hit.margin < captionMargin &&
+            '\n' !in text && words.count { it == ' ' } < 12) return null
+
+        val strength = strength(hit.score, hit.margin)
+        val strong = accepts(hit.score, hit.margin)
+        val supported = when {
+            strong -> true
+            terms.isEmpty() || text.isBlank() -> false
+            // Translations can have no shared words.
+            translation -> strength >= if (descriptive) 0.27f else 0.31f
+            descriptive && found.size >= 2 -> true
+            descriptive && found.isNotEmpty() -> strength >= 0.28f
+            else -> false
+        }
+        return Evidence(strength + 0.012f * found.size, strong, supported)
     }
 
     fun verdict(shown: List<MeaningMatch>, coverage: Float): Verdict {
@@ -66,7 +178,8 @@ object Groups {
     fun meaningChance(meaning: MeaningResult?): Double {
         val c = VaultConfig.Retrieval
         val top = meaning?.shown?.firstOrNull() ?: return 0.0
-        return sigmoid(c.MEANING_BIAS + c.MEANING_STANDING * top.standing + c.MEANING_MARGIN * top.margin)
+        val standing = (top.score - c.MEANING_REFERENCE_MEAN) / c.MEANING_REFERENCE_DEVIATION
+        return sigmoid(c.MEANING_BIAS + c.MEANING_STANDING * standing + c.MEANING_MARGIN * top.margin)
     }
 
     private fun verdict(chance: Double, sureAt: Double): Verdict = if (chance >= sureAt) Verdict.SURE else Verdict.POSSIBLE

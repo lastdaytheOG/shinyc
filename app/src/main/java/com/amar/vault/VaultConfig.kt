@@ -63,6 +63,16 @@ object VaultConfig {
 
         const val MEANING_FIXED_MARGIN = 0.03f
 
+        // A passage can also be much closer to this query than to any generic prompt.
+        const val MEANING_SPECIFIC_MARGIN = 0.12f
+        const val MEANING_DESCRIPTIVE_MARGIN = 0.08f
+        const val MEANING_MIN_SIMILARITY = 0.25f
+
+        // Reference distribution across search-bench passages. Use a fixed scale for
+        // comparing groups so adding unrelated pages cannot bury a semantic result.
+        const val MEANING_REFERENCE_MEAN = 0.545f
+        const val MEANING_REFERENCE_DEVIATION = 0.041f
+
         const val MEANING_SHOWN = 500
 
         const val SAYS_BIAS = -3.5844

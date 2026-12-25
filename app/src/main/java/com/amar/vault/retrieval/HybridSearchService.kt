@@ -6,7 +6,6 @@ import com.amar.vault.SortOrder
 import com.amar.vault.VaultConfig
 import com.amar.vault.VaultItem
 import com.amar.vault.VaultLog
-import com.amar.vault.isDocumentPiece
 import com.amar.vault.photos.PhotoGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +14,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -29,8 +30,6 @@ import kotlinx.coroutines.withTimeoutOrNull
  *  - final fused order has a stable secondary key (ties → id) for deterministic tests;
  *  - optional [RetrievalTrace] emitted from the real path (zero cost when no sink).
  *
- * The ONLY behaviour-sensitive change — candidate-bounded substring/fuzzy — is gated behind
- * [VaultConfig.Retrieval.CANDIDATE_BOUNDED] (default false) until Phase 0B validates it.
  * Cancellation is cooperative: lanes run in a coroutineScope and honour ensureActive().
  */
 class HybridSearchService(
@@ -49,9 +48,11 @@ class HybridSearchService(
         val WHITESPACE = Regex("\\s+")
         /** Whatever is not part of a word: not a letter, a combining mark or a digit. */
         val NOT_A_WORD = Regex("[^\\p{L}\\p{M}\\p{N}]+")
-        /** More than a query has words: the scan lane's sort key is `words said * this + words`. */
-        const val SAID_RADIX = 1024
-        const val TYPED_TERM_CANDIDATES = 2000
+        val MATCH_ORDER = compareByDescending<Matched> { it.exact }
+            .thenByDescending { it.inName }
+            .thenByDescending { it.said }
+            .thenByDescending { it.hits }
+            .thenByDescending { it.alone }
     }
 
     override suspend fun retrieve(request: RetrievalRequest): RetrievalResult =
@@ -87,8 +88,9 @@ class HybridSearchService(
     ): RetrievalResult {
         val result = execute(request, onStage)
         val plan = request.plan
-        // Photos from the period asked about are an answer too: the filter is kept for them.
-        if (result.items.isNotEmpty() || result.photos.isNotEmpty() || !request.tuning.relaxEmptyFilter ||
+        // Preserve the period when a photo or a semantic match is the only visible answer.
+        if (result.items.isNotEmpty() || result.photos.isNotEmpty() || !result.meaning?.shown.isNullOrEmpty() ||
+            !request.tuning.relaxEmptyFilter ||
             plan == null || plan.strict.isEmpty()) return result
         // With the words the filter was read from put back: for "last month" typed on its own
         // they are all there is to look for, and the list was simply empty.
@@ -142,6 +144,8 @@ class HybridSearchService(
         // The query with the punctuation typed onto its words taken off: "last working days?"
         // is the phrase "last working days".
         val barePhrase = typedWords.joinToString(" ") { it.bare }
+        val exactPhrase = if (tuning.wholeWordsFirst && barePhrase.isNotEmpty())
+            QueryWord.exactPhrase(barePhrase) else null
         // The parts of words typed with punctuation inside them ("node.js" is "node" and "js").
         val bareWords = typedWords.flatMap { it.typed.split(NOT_A_WORD) }.filter { it.length >= 2 }.toSet()
         val wordOrder = typedWords.flatMap { it.typed.split(NOT_A_WORD) }.filter { it.isNotEmpty() }
@@ -186,11 +190,20 @@ class HybridSearchService(
             if (!tuning.photoLane || text.isBlank()) return emptyList()
             return try {
                 val inPeriod: ((String) -> Boolean)? = strictIds?.let { ids -> { id: String -> id in ids } }
-                val matches = photos.search(text, VaultConfig.Retrieval.PHOTO_BUDGET, inPeriod)
-                if (matches.isEmpty()) return emptyList()
-                val rows = repository.getByIds(matches.map { it.itemId }).associateBy { it.id }
-                matches.mapNotNull { m -> rows[m.itemId]?.let { PhotoHit(it, m.score, m.margin, m.possible) } }
-                    .filter { only == null || only(it.item) }
+                val limit = VaultConfig.Retrieval.PHOTO_BUDGET
+                // Item filters need a hydrated row. Keep reading ranked ids until enough pass.
+                val matches = photos.search(text, if (only == null) limit else Int.MAX_VALUE, inPeriod)
+                val kept = ArrayList<PhotoHit>()
+                for (batch in matches.asSequence().chunked(400)) {
+                    val rows = repository.getByIds(batch.map { it.itemId }).associateBy { it.id }
+                    for (m in batch) {
+                        val item = rows[m.itemId] ?: continue
+                        if (only != null && !only(item)) continue
+                        kept.add(PhotoHit(item, m.score, m.margin, m.possible))
+                        if (kept.size == limit) return kept
+                    }
+                }
+                kept
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -203,11 +216,12 @@ class HybridSearchService(
             if (!tuning.semanticEnabled || text.isBlank() || !meaning.isReady) return null
             return try {
                 val inPeriod: ((String) -> Boolean)? = strictIds?.let { ids -> { id: String -> id in ids } }
-                val scan = withTimeoutOrNull(VaultConfig.Retrieval.MEANING_DEADLINE_MS) { meaning.scan(text, budget.meaning, inPeriod) }
-                when {
-                    scan == null -> MeaningResult(emptyList(), emptyList(), Verdict.NOTHING, 0f, timedOut = true)
-                    else -> MeaningLane.resolve(scan, repository, meaning, only, tuning.onePerDocument)
-                }
+                meaning.prepare()
+                val scan = withTimeoutOrNull(VaultConfig.Retrieval.MEANING_DEADLINE_MS) {
+                    Result.success(meaning.scan(text, budget.meaning, inPeriod))
+                } ?: return MeaningResult(emptyList(), emptyList(), Verdict.NOTHING_YET, 0f, timedOut = true)
+                MeaningLane.resolve(scan.getOrNull() ?: return null, repository, meaning, only, tuning.onePerDocument,
+                    MeaningGate(query = text))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -249,39 +263,44 @@ class HybridSearchService(
                 }
                 val extra = folded + aliasTerms
                 val engineQuery = if (extra.isEmpty()) expandedQuery else expandedQuery + " " + extra.joinToString(" ")
-                hydrateRanked(lexical.bm25(engineQuery, fetch), tuning).applyStrictFilter()
-                    .let { if (tuning.onePerDocument) it.firstPerDocument(budget.bm25) else it }
+                val ids = lexical.bm25(engineQuery, fetch)
+                val eligible = hydrateRanked(ids, tuning).applyStrictFilter()
+                val rows = if (tuning.onePerDocument) eligible.firstPerDocument(budget.bm25) else eligible
+                // Detect truncation BEFORE filters and document grouping shrink the list.
+                KeywordBatch(rows, eligible, ids.size >= minOf(fetch, com.amar.vault.NativeSearchEngine.MAX_RESULTS))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                VaultLog.e("HybridSearch", "BM25 error: ${e.message}"); emptyList()
+                VaultLog.e("HybridSearch", "BM25 error: ${e.message}")
+                KeywordBatch(emptyList(), emptyList(), truncated = true)
             }
         }
 
-        // Substring/fuzzy base set: full snapshot (classic) or the bounded candidate union.
-        // Loaded once and shared by both lanes — inside a lane, so the KEYWORD stage below is
-        // never queued behind a full-corpus read. Each item's ocrText is lowercased ONCE here
-        // (previously three full-corpus String allocations per query). Matching semantics are
-        // unchanged (same default-locale lowercase on both text and query). The searchable
-        // name is lowered alongside it; every chunk of a document carries the same file name,
-        // so it is built once per name rather than once per row.
         val loweredBaseDeferred = async(Dispatchers.IO) {
-            val base = if (tuning.candidateBounded)
-                strictIds?.let { repository.inSnapshotOrder(it.toList()) } ?: boundedBaseSet(expandedQuery, budget, bm25Deferred.await())
-            else
-                repository.allItemsSnapshot()
-            val fileNames = HashMap<String, String>()
-            base.applyStrictFilter().map { item ->
-                val name = when {
-                    item.title != null -> loweredName(item)
-                    !item.itemType.isDocument -> ""
-                    else -> fileNames.getOrPut(item.sourceFile) { loweredName(item) }
+            val batches = when {
+                !tuning.candidateBounded -> flowOf(repository.allItemsSnapshot())
+                strictIds != null && strictIds.size <= 900 -> flowOf(repository.inSnapshotOrder(strictIds.toList()))
+                strictIds != null -> repository.scanBatches()
+                else -> boundedBaseSet(expandedQuery, budget, bm25Deferred.await(), only, typedWords)
+            }
+            flow {
+                batches.collect { batch ->
+                    val fileNames = HashMap<String, String>()
+                    for (item in batch.applyStrictFilter()) {
+                        val name = when {
+                            item.title != null -> loweredName(item)
+                            !item.itemType.isDocument -> ""
+                            else -> fileNames.getOrPut(item.sourceFile) { loweredName(item) }
+                        }
+                        emit(Candidate(item, RowText.of(item), name))
+                    }
                 }
-                Candidate(item, RowText.of(item), name)
             }
         }
 
         val substringDeferred = async(Dispatchers.IO) {
             substringLane(loweredBaseDeferred.await(), qLower, meanings, budget.substring, tuning.onePerDocument,
-                tuning.pageWordsBeforeTags, wholeWordsFirst = tuning.wholeWordsFirst)
+                tuning.pageWordsBeforeTags, exactPhrase, tuning.nameBonus)
         }
         // A typed word that is in the vault as typed needs no typo help: its look-alikes are
         // other words ("cloud" for "claude"), not misspellings of it. Null = the previous
@@ -326,7 +345,7 @@ class HybridSearchService(
             val reading = readingDeferred.await()
             if (guesser == null || !tuning.hinglishLanes || reading == null || reading === hinglish) return@async null
             val marked = typedWords.any { Hinglish.isMarker(it.bare) }
-            val seenInHindi = marked || hinglishFound(reading, guessedLaneDeferred.await() ?: bm25Deferred.await())
+            val seenInHindi = marked || hinglishFound(reading, guessedLaneDeferred.await() ?: bm25Deferred.await().rows)
                 .any { it.length >= 3 && !Hinglish.isLittle(it) }
             if (!seenInHindi) return@async null
             try {
@@ -339,7 +358,7 @@ class HybridSearchService(
             }
         }
         val photoHindiQueryDeferred = async(Dispatchers.Default) {
-            if (guesser == null || !tuning.hinglishModel) return@async null
+            if (guesser == null || !tuning.hinglishLanes) return@async null
             val found = substringDeferred.await().wordsFound
             val marked = typedWords.any { Hinglish.isMarker(it.bare) }
             val hasUnmatchedWord = typedWords.any {
@@ -363,7 +382,7 @@ class HybridSearchService(
         val missingWordsDeferred = async(Dispatchers.IO) {
             if (legacyTypoHelp) null
             else substringDeferred.await().wordsFound.let { found ->
-                val inHindi = hinglishFound(readingDeferred.await(), guessedLaneDeferred.await() ?: bm25Deferred.await())
+                val inHindi = hinglishFound(readingDeferred.await(), guessedLaneDeferred.await() ?: bm25Deferred.await().rows)
                 typedWords.filter { it.typed !in found && it.bare !in inHindi }.map { it.bare }.distinct()
             }
         }
@@ -390,6 +409,7 @@ class HybridSearchService(
         fun gate(missingWords: List<String>, hindi: Hinglish.Query? = hinglish) = Gate(
             gateWords, barePhrase, bareWords, wordOrder, legacyTypoHelp, tuning.pageWordsBeforeTags,
             nameBonus = tuning.nameBonus,
+            exactPhrase = exactPhrase,
             shadowWords = when {
                 hindi != null -> hindi.allKeys.toSet()
                 tuning.hinglishBridge -> Hinglish.foldedQueryWords(qLower).toSet()
@@ -417,7 +437,7 @@ class HybridSearchService(
         // said "break", "current" and "standard". It now looks for the word inside longer
         // words and then for near spellings, as the lanes below do; this rule stays as the
         // judge of whatever it names.)
-        // A page that says a query word is never swapped for another once it has been shown.
+        // Prefer the page saying the whole phrase over one matching only part of it.
         val documentRow = HashMap<String, VaultItem>()
         val standings = HashMap<String, Int>()
         fun claimDocuments(lane: List<VaultItem>, judge: Gate?) {
@@ -435,7 +455,7 @@ class HybridSearchService(
         fun List<VaultItem>.asDocumentRows(): List<VaultItem> =
             if (!tuning.onePerDocument) this else map { documentRow.getValue(documentKey(it)) }
 
-        val bm25Lane = bm25Deferred.await()
+        val bm25Lane = bm25Deferred.await().rows
         claimDocuments(bm25Lane, judge = null)
         if (onStage != null && bm25Lane.isNotEmpty()) {
             surface(RetrievalStage.KEYWORD, fuseAndRank(bm25Lane.asDocumentRows(), emptyList(), emptyList(),
@@ -546,10 +566,10 @@ class HybridSearchService(
                         }
                 }
                 if (typed.isNotEmpty()) {
-                    lexical.awaitReady()
-                    val candidates = typed.flatMap { (term, _) -> lexical.bm25(term, TYPED_TERM_CANDIDATES) + lexical.fts(term, TYPED_TERM_CANDIDATES) }.distinct()
-                    candidates.chunked(500).forEach { some ->
-                        repository.getByIds(some).forEach { item -> if (item.id !in matchingIds && saysIt(item)) matchingIds.add(item.id) }
+                    // A common year can occur on thousands of pages. A capped keyword
+                    // lookup would silently remove later pages from the strict filter.
+                    repository.scanBatches().collect { batch ->
+                        for (item in batch) if (item.id !in matchingIds && saysIt(item)) matchingIds.add(item.id)
                     }
                 }
             } else if (constraint.type == "AMOUNT" && constraint.amountRange != null) {
@@ -673,7 +693,10 @@ class HybridSearchService(
     private class SubstringScan(val hits: List<VaultItem>, val wordsFound: Set<String>)
 
     /** A row the scan lane matched: its sort key, and how many query words are on its page. */
-    private class Matched(val item: VaultItem, val key: Int, val onPage: Int)
+    private class Matched(
+        val item: VaultItem, val exact: Boolean, val inName: Boolean, val said: Int,
+        val hits: Int, val alone: Int, val onPage: Int,
+    )
 
     /**
      * With [pageFirst], rows are ranked by how many of the query's words they say — on their
@@ -686,17 +709,25 @@ class HybridSearchService(
      * among those that rank with it, with the most of the query's words on the page itself
      * ([firstPerDocumentByItsPage]).
      */
-    private fun substringLane(
-        items: List<Candidate>, qLower: String, meanings: List<QueryWord>, limit: Int, onePerDocument: Boolean,
-        pageFirst: Boolean, wholeWordsFirst: Boolean = false,
+    private suspend fun substringLane(
+        items: Flow<Candidate>, qLower: String, meanings: List<QueryWord>, limit: Int, onePerDocument: Boolean,
+        pageFirst: Boolean, phrase: QueryWord?, nameBonus: Boolean,
     ): SubstringScan {
         if (qLower.length < 2) return SubstringScan(emptyList(), emptySet())
         val words = QueryWord.of(qLower) + meanings
         val found = BooleanArray(words.size)
-        // Same result set and order as the previous filter → sortedByDescending → take:
-        // any-word match to qualify, stable sort by match count descending, first [limit].
         val matched = ArrayList<Matched>()
-        for (c in items) {
+        fun trim() {
+            matched.sortWith(MATCH_ORDER)
+            val top = when {
+                !onePerDocument -> matched.take(limit)
+                pageFirst -> firstPerDocumentByItsPage(matched, limit)
+                else -> matched.distinctBy { documentKey(it.item) }.take(limit)
+            }
+            matched.clear()
+            matched.addAll(top)
+        }
+        items.collect { c ->
             var hits = 0
             var said = 0
             var onPage = 0
@@ -709,20 +740,19 @@ class HybridSearchService(
                 val onThePage = words[i].isIn(c.text, c.pageEnd)
                 if (onThePage) onPage++
                 if (inName || onThePage) said++
-                if (wholeWordsFirst && (words[i].standsAloneIn(c.text, c.pageEnd) || words[i].standsAloneIn(c.name))) alone++
+                if (phrase != null && (words[i].standsAloneIn(c.text, c.pageEnd) || words[i].standsAloneIn(c.name))) alone++
             }
-            // One sort key: the count of words the row says, then the count it has at all, then
-            // how many of them stand as words of their own. Rows that tie on all of that keep
-            // the order the vault hands them over in, newest first.
-            if (hits > 0) matched.add(Matched(c.item, (said * SAID_RADIX + hits) * SAID_RADIX + alone, onPage))
+            if (hits > 0) {
+                // Prefer a complete phrase before truncation as well as during fusion.
+                val named = pageFirst && phrase?.standsAloneIn(c.name) == true
+                val exact = named || (pageFirst && phrase?.standsAloneIn(c.text, c.pageEnd) == true)
+                matched.add(Matched(c.item, exact, nameBonus && named, said, hits, alone, onPage))
+                if (matched.size >= limit + 400) trim()
+            }
         }
-        matched.sortByDescending { it.key } // stable, like sortedByDescending
+        trim()
         return SubstringScan(
-            hits = when {
-                !onePerDocument -> matched.take(limit).map { it.item }
-                pageFirst -> firstPerDocumentByItsPage(matched, limit)
-                else -> matched.map { it.item }.firstPerDocument(limit)
-            },
+            hits = matched.map { it.item },
             wordsFound = words.indices.filter { found[it] }.mapTo(HashSet()) { words[it].typed },
         )
     }
@@ -731,7 +761,7 @@ class HybridSearchService(
      * The first [limit] documents of [ranked], in the order of their first rows, each named by
      * the row with the most query words on its page among its rows that rank with its first.
      */
-    private fun firstPerDocumentByItsPage(ranked: List<Matched>, limit: Int): List<VaultItem> {
+    private fun firstPerDocumentByItsPage(ranked: List<Matched>, limit: Int): List<Matched> {
         val place = HashMap<String, Int>()
         val out = ArrayList<Matched>(minOf(ranked.size, limit))
         for (row in ranked) {
@@ -742,19 +772,19 @@ class HybridSearchService(
                     place[document] = out.size
                     out.add(row)
                 }
-            } else if (row.key == out[at].key && row.onPage > out[at].onPage) {
+            } else if (MATCH_ORDER.compare(row, out[at]) == 0 && row.onPage > out[at].onPage) {
                 out[at] = row
             }
         }
-        return out.map { it.item }
+        return out
     }
 
     /**
      * [candidates] are the query words that may be matched by a near spelling; with [roots],
      * also by the word they were made from ([FuzzyMatcher]).
      */
-    private fun fuzzyLane(
-        items: List<Candidate>, qLower: String, candidates: List<String>, limit: Int, onePerDocument: Boolean,
+    private suspend fun fuzzyLane(
+        items: Flow<Candidate>, qLower: String, candidates: List<String>, limit: Int, onePerDocument: Boolean,
         roots: Boolean, pageFirst: Boolean,
     ): List<VaultItem> {
         if (qLower.length < 4) return emptyList()
@@ -770,13 +800,12 @@ class HybridSearchService(
         // With [pageFirst]: where in `out` a document stands by a row that has the near
         // spelling only among its tags, for a page of it that says the word to take over.
         val byTagOnly = if (onePerDocument && pageFirst) HashMap<String, Int>() else null
-        for (c in items) {
-            if (out.size >= limit) break
+        items.takeWhile { out.size < limit }.collect { c ->
             val document = documentKey(c.item)
-            if (matchedDocuments != null && document in matchedDocuments) continue
+            if (matchedDocuments != null && document in matchedDocuments) return@collect
             val at = matcher.indexOfMatch(c.text)
             val saysIt = (at >= 0 && at < c.pageEnd) || (c.name.isNotEmpty() && matcher.matches(c.name))
-            if (at < 0 && !saysIt) continue
+            if (at < 0 && !saysIt) return@collect
             if (saysIt || byTagOnly == null) {
                 val held = byTagOnly?.remove(document)
                 if (held != null) out[held] = c.item else out.add(c.item)
@@ -789,15 +818,30 @@ class HybridSearchService(
         return out
     }
 
-    /** Candidate union for the bounded path (gated). Conditional fallback to full scan
-     *  only when the index lanes recall nothing — bounded frequency, not per-query O(N). */
-    private suspend fun boundedBaseSet(q: String, budget: CandidateBudget, bm25Hydrated: List<VaultItem>): List<VaultItem> {
+    private class KeywordBatch(val rows: List<VaultItem>, val pages: List<VaultItem>, val truncated: Boolean)
+
+    /** Use the cheap union only while the indexes can cover the query. */
+    private suspend fun boundedBaseSet(
+        q: String, budget: CandidateBudget, keyword: KeywordBatch, only: ((VaultItem) -> Boolean)?,
+        typed: List<QueryWord>,
+    ): Flow<List<VaultItem>> {
+        if (keyword.truncated) return repository.scanBatches()
         val ftsIds = lexical.fts(q, budget.fts)
+        if (ftsIds.size >= budget.fts) return repository.scanBatches()
         val words = q.lowercase().split(WHITESPACE).filter { it.length >= 2 && !com.amar.vault.ResultWording.isSmall(it) }.distinct()
         val perWord = if (words.size < 2) emptyList() else words.flatMap { lexical.bm25(it, minOf(budget.bm25, VaultConfig.Retrieval.BM25_BUDGET)) }
-        val unionIds = (bm25Hydrated.map { it.id } + ftsIds + perWord).distinct()
+        val unionIds = (keyword.pages.map { it.id } + ftsIds + perWord).distinct()
         val union = repository.inSnapshotOrder(unionIds)
-        return if (union.isEmpty()) repository.allItemsSnapshot() else union
+        // The native engine can also return near spellings, shadows and acronym expansions.
+        // Their presence does not prove a literal match survived filtering.
+        val wanted = typed.filterNot { com.amar.vault.ResultWording.isSmall(it.bare) }.ifEmpty { typed }
+        val covered = union.any { item ->
+            if (only != null && !only(item)) return@any false
+            val text = RowText.of(item).all
+            val name = loweredName(item)
+            wanted.all { it.isIn(text) || it.isIn(name) }
+        }
+        return if (covered) flowOf(union) else repository.scanBatches()
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -839,6 +883,7 @@ class HybridSearchService(
         val pageFirst: Boolean,
         val nearMissing: FuzzyMatcher?,
         val nameBonus: Boolean = true,
+        val exactPhrase: QueryWord? = null,
         val shadowWords: Set<String> = emptySet(),
         val aliasWords: Set<String> = emptySet(),
         val hinglish: Hinglish.Query? = null,
@@ -896,6 +941,7 @@ class HybridSearchService(
             val text = row.all
             val pageEnd = pageEnd(row)
             return when {
+                pageFirst && exactPhrase?.standsAloneIn(text, pageEnd) == true -> 6
                 pageFirst && (pageSaysAWord(text, pageEnd) || hindi?.onPage == true) -> 5
                 wordsSaid(text, pageEnd, name, hindi) > 0 -> 4
                 wordsIn(text, name) > 0 || hasAPartOfAWord(text, name) -> 3
@@ -955,6 +1001,7 @@ class HybridSearchService(
         val fuzzyIds = fuzzyResults.map { it.id }.toSet()
         val queryWords = gate.words
         val barePhrase = gate.barePhrase.takeIf { it != qLower }
+        val exactIds = HashSet<String>()
         var anyHasAQueryWord = false
         val toRemove = mutableListOf<String>()
         for ((id, item) in itemMap) {
@@ -970,6 +1017,9 @@ class HybridSearchService(
                 val pageEnd = gate.pageEnd(row)
                 val page = if (pageEnd == text.length) text else text.substring(0, pageEnd)
                 val said = if (pageEnd == text.length) matched else gate.wordsSaid(text, pageEnd, name, hindi)
+                gate.exactPhrase?.let { phrase ->
+                    if (phrase.standsAloneIn(page) || phrase.standsAloneIn(name)) exactIds.add(id)
+                }
                 if (page.contains(qLower) || name.contains(qLower) ||
                     (barePhrase != null && (page.contains(barePhrase) || name.contains(barePhrase))) ||
                     (hindi != null && hindi.run >= gate.typedCount)) {
@@ -1009,7 +1059,8 @@ class HybridSearchService(
 
         // Sort with a STABLE secondary key (ties → id) for deterministic results.
         val ranked = itemMap.entries
-            .sortedWith(compareByDescending<Map.Entry<String, VaultItem>> { rrfScores[it.key] ?: 0.0 }
+            .sortedWith(compareByDescending<Map.Entry<String, VaultItem>> { it.key in exactIds }
+                .thenByDescending { rrfScores[it.key] ?: 0.0 }
                 .thenBy { it.key })
             .map { it.value }
 

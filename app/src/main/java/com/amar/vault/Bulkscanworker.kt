@@ -17,10 +17,13 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.amar.vault.indexing.DecodeAhead
 import com.amar.vault.indexing.DiscoveryEngine
 import com.amar.vault.indexing.DiscoverySpec
 import com.amar.vault.indexing.FixedBatchPolicy
 import com.amar.vault.indexing.HeatPacer
+import com.amar.vault.indexing.ScanNow
+import com.amar.vault.vectors.TextVectorWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -53,6 +56,7 @@ class BulkScanWorker @dagger.assisted.AssistedInject constructor(
 
         /** A notification and a progress record cost a trip to the system and a database write. */
         private const val PROGRESS_EVERY_MS = 1000L
+        private const val ROOM_AHEAD = 512L * 1024 * 1024
 
         /** Enqueue a bulk scan. Safe to call multiple times — WorkManager deduplicates. */
         fun enqueue(context: Context) {
@@ -99,7 +103,16 @@ class BulkScanWorker @dagger.assisted.AssistedInject constructor(
         return buildForegroundInfo(0, 0, 0)
     }
 
-    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+    override suspend fun doWork(): Result =
+        ScanNow.during(after = { TextVectorWorker.changed(applicationContext) }) { scan() }
+
+    private fun hasRoomAhead(): Boolean {
+        val memory = android.app.ActivityManager.MemoryInfo()
+        applicationContext.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory) ?: return false
+        return !memory.lowMemory && memory.availMem - memory.threshold > ROOM_AHEAD
+    }
+
+    private suspend fun scan(): Result = withContext(Dispatchers.IO) {
         try {
             createNotificationChannel()
             health.beginIndexingSession()
@@ -131,6 +144,11 @@ class BulkScanWorker @dagger.assisted.AssistedInject constructor(
 
             // 8-photo bursts with a 2s cool-down between them while the phone is warm (skipped after the final burst).
             var lastProgress = 0L
+            val ahead = DecodeAhead<android.net.Uri, android.graphics.Bitmap>(this, ::hasRoomAhead) { uri ->
+                com.amar.vault.indexing.BitmapDecoding.decodeStreamBounded(
+                    openStream = { applicationContext.contentResolver.openInputStream(uri) }
+                )
+            }
             val outcome = engine.process(
                 candidates = uris,
                 policy = FixedBatchPolicy(VaultConfig.Indexing.BATCH_SIZE),
@@ -145,9 +163,10 @@ class BulkScanWorker @dagger.assisted.AssistedInject constructor(
                     }
 
                     try {
-                        val bitmap = com.amar.vault.indexing.BitmapDecoding.decodeStreamBounded(
-                            openStream = { applicationContext.contentResolver.openInputStream(photoUri) }
-                        )
+                        val asked = SystemClock.elapsedRealtime()
+                        val bitmap = ahead.take(photoUri)
+                        IndexMetrics.recordDuration(IndexMetrics.Timing.INDEX_DECODE_WAIT, SystemClock.elapsedRealtime() - asked)
+                        ahead.start(uris.getOrNull(i + 1))
                         if (bitmap != null) {
                             val stored = toRead[i].storedId
                             if (stored != null) pipeline.indexChanged(bitmap, photoUri.toString(), stored)

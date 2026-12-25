@@ -44,6 +44,62 @@ class PictureReaderSocketTest {
         ImageContentExtractor(ApplicationProvider.getApplicationContext(), english, hindi)
 
     @Test
+    fun deferredReadUsesOnlyMatchingPixelsAndKeepsEveryExtraPass() = runBlocking {
+        val answer = found(block(line("Invoice number 345678", 100, confidence = 0.45f)))
+        val hindiAnswer = found(block(line("भुगतान १२३४", 300)))
+        val english = ScriptedReader(answer)
+        val hindi = ScriptedReader(hindiAnswer)
+        val reader = extractor(english, hindi)
+        val screen = picture().apply { eraseColor(android.graphics.Color.WHITE) }
+        val full = reader.extract(screen).ocrText
+        val fullEn = english.reads
+        val fullHi = hindi.reads
+        assertTrue(reader.extract(screen, "a", quick = true).deeper)
+        val resumed = reader.extract(screen, "a", resumeDeferred = true)
+        assertEquals(full, resumed.ocrText)
+        assertEquals(fullEn * 2, english.reads)
+        assertEquals(fullHi * 2, hindi.reads)
+        assertTrue(reader.extract(screen, "a", quick = true).deeper)
+        screen.setPixel(screen.width - 1, screen.height - 1, android.graphics.Color.BLACK)
+        reader.extract(screen, "a", resumeDeferred = true)
+        assertEquals(fullEn * 3 + 1, english.reads)
+        assertEquals(fullHi * 3 + 1, hindi.reads)
+    }
+
+    @Test
+    fun aDeferredHindiPassStillRunsAndManualRereadsNeverUseTheCache() = runBlocking {
+        val english = ScriptedReader(found(block(line("Paid 4981", 100))))
+        val hindi = ScriptedReader(found(block(line("शुल्क जमा १२३", 300))))
+        val reader = extractor(english, hindi)
+        val screen = picture().apply { eraseColor(android.graphics.Color.WHITE) }
+        reader.extract(screen, "a", quick = true, hindi = false)
+        assertEquals(0, hindi.reads)
+        val result = reader.extract(screen, "a", resumeDeferred = true)
+        assertTrue(hindi.reads > 0)
+        reader.extract(screen, "a", quick = true)
+        val before = english.reads
+        assertEquals(result.ocrText, reader.extract(screen, "a").ocrText)
+        assertTrue(english.reads > before)
+    }
+
+    @Test
+    fun onlyAnOpaqueMatchingScreenCanResumeAndOnlyOnce() {
+        val cache = PendingScreenReads()
+        val raw = PendingScreenReads.Raw(found(block(line("Monthly statement", 100))), nothing)
+        val opaque = Bitmap.createBitmap(20, 30, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.WHITE) }
+        cache.remember("first", opaque, raw)
+        assertEquals(null, cache.take("second", opaque))
+        val back = checkNotNull(cache.take("first", opaque))
+        assertEquals(raw.english.text, back.english.text)
+        assertEquals(raw.english.blocks.single().lines.single().confidence, back.english.blocks.single().lines.single().confidence)
+        assertEquals(raw.hindi?.text, back.hindi?.text)
+        assertEquals(null, cache.take("first", opaque))
+        opaque.setPixel(10, 10, android.graphics.Color.TRANSPARENT)
+        cache.remember("alpha", opaque, raw)
+        assertEquals(null, cache.take("alpha", opaque))
+    }
+
+    @Test
     fun aSureScreenIsStoredFromOneReadByEachReaderInTheOrderItIsReadOnTheScreen() = runBlocking {
         val english = ScriptedReader(
             found(

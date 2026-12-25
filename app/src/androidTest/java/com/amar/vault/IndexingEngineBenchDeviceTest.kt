@@ -9,6 +9,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.amar.vault.photos.photoSearchOf
+import com.amar.vault.indexing.DeeperReads
+import com.amar.vault.vectors.TextPassages
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -78,6 +80,10 @@ class IndexingEngineBenchDeviceTest {
         val photos = photoSearchOf(app)
         photos.install()
         val encoders = photos.encodersForBenchmark()
+        val complete = args.getString("complete") == "true"
+        if (complete) check(encoders != null && photos.textModelId != null && photos.modelId != null) {
+            "A complete scan requires the model pack"
+        }
         delay(args.getString("settle")?.toLong() ?: 4000L)
 
         // -e fill N: a vault that already holds N pieces of documents; -e fillPictures N: N pictures.
@@ -135,8 +141,33 @@ class IndexingEngineBenchDeviceTest {
             lastCount = n
             delay(50)
         }
+        val scanEnd = System.nanoTime() - 1_000_000_000L
+        // The bulk worker can finish long before deferred OCR and text vectors.
+        // Do not start extra work or bypass charging and thermal constraints.
+        var completeAt = 0L
+        if (complete && state == WorkInfo.State.SUCCEEDED) {
+            val model = checkNotNull(photos.textModelId)
+            val photoModel = checkNotNull(photos.modelId)
+            val deadline = t0 + 13_800_000_000_000L
+            while (true) {
+                val deferred = DeeperReads.get(app).size() + DeeperReads.hindiChecks(app).size()
+                val text = db.textVectorDao().countWithout(model, 2, TextPassages.MIN_CHARS)
+                val missingPhotos = db.photoVectorDao().countWithout(photoModel)
+                val now = System.nanoTime()
+                if (deferred + text + missingPhotos == 0) {
+                    if (completeAt != 0L) break
+                    completeAt = now
+                } else completeAt = 0L
+                check(now < deadline) { "Incomplete scan: deferred=$deferred text=$text photos=$missingPhotos" }
+                peakHeap = maxOf(peakHeap, heapMb())
+                peakNative = maxOf(peakNative, nativeMb())
+                if (Build.VERSION.SDK_INT >= 29) worst = maxOf(worst, power.currentThermalStatus)
+                delay(1000)
+            }
+            lastCount = db.photoVectorDao().countOf(photoModel)
+        }
         watcher?.cancel()
-        val settledAt = System.nanoTime() - 1_000_000_000L
+        val settledAt = maxOf(scanEnd, completeAt)
         val totalMs = (maxOf(settledAt, workEndedAt) - t0) / 1e6
         val cpuMs = android.os.Process.getElapsedCpuTime() - cpuStart
 
@@ -149,6 +180,9 @@ class IndexingEngineBenchDeviceTest {
             put("new_rows", rows)
             put("new_vectors", lastCount - vectorsBefore)
             put("models_loaded", encoders != null)
+            put("waited_for_full_index", completeAt != 0L)
+            put("bulk_worker_ms", (workEndedAt - t0) / 1e6)
+            if (completeAt != 0L) put("text_vectors", db.textVectorDao().rowsWithVector(photos.textModelId!!))
             put("total_ms", totalMs)
             put("ms_per_picture", if (pictures > 0) totalMs / pictures else 0.0)
             put("cpu_ms_process", cpuMs)
@@ -251,6 +285,10 @@ class IndexingEngineBenchDeviceTest {
         val items = db.vaultDao().getAll()
         val model = photoSearchOf(app).modelId.orEmpty()
         val vectors = db.photoVectorDao().allOf(model).associateBy { it.itemId }
+        val textVectors = if (args.getString("complete") == "true")
+            db.textVectorDao().allOf(checkNotNull(photoSearchOf(app).textModelId))
+                .filter { it.part == 0 }.associateBy { it.rowId }
+        else null
         val metaDao = db.vaultMetadataDao()
         val documents = db.vaultDocumentDao().getAll().associateBy { it.id }
         val lines = items.map { item ->
@@ -271,6 +309,15 @@ class IndexingEngineBenchDeviceTest {
                 put("meta", sha(meta.joinToString("\n").toByteArray()))
                 put("meta_rows", meta.size)
                 put("vector", v?.let { sha(it.vector) + ":" + it.scale } ?: "")
+                if (textVectors != null) {
+                    val text = textVectors[item.id]
+                    if (item.ocrText.trim(' ').length >= TextPassages.MIN_CHARS) {
+                        check(text != null && text.textHash == TextPassages.hash(TextPassages.of(item))) {
+                            "Missing or stale text vector for $key"
+                        }
+                    }
+                    put("text_vector", text?.let { sha(it.vector) + ":" + it.scale.toRawBits() } ?: "")
+                }
             }.toString()
         }.sorted()
         File(out, "$label.digest.jsonl").writeText(lines.joinToString("\n", postfix = "\n"))

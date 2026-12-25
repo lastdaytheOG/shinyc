@@ -96,8 +96,8 @@ class IndexingPipeline private constructor(private val context: Context) {
      * what was read off it before ([com.amar.vault.indexing.PictureTextUpkeep]). Its date and its
      * photo vector stay as they are.
      */
-    suspend fun rereadBitmap(bitmap: Bitmap, uri: String, id: String) {
-        beingRead.once(id) { readAndStore(bitmap, uri, id, reread = true) }
+    suspend fun rereadBitmap(bitmap: Bitmap, uri: String, id: String, resumeDeferred: Boolean = false) {
+        beingRead.once(id) { readAndStore(bitmap, uri, id, reread = true, resumeDeferred = resumeDeferred) }
     }
 
     suspend fun checkHindi(bitmap: Bitmap, uri: String, id: String, knownName: String = ""): Boolean {
@@ -107,7 +107,7 @@ class IndexingPipeline private constructor(private val context: Context) {
         val hindi = com.amar.vault.indexing.ImageContentExtractor.saysHindi(found.text)
         if (hindi) {
             IndexMetrics.increment(IndexMetrics.Event.IMAGE_OCR_HINDI_FOUND_LATER)
-            rereadBitmap(bitmap, uri, id)
+            rereadBitmap(bitmap, uri, id, resumeDeferred = true)
         }
         hindiChecks.mark(id, false)
         return hindi
@@ -123,6 +123,7 @@ class IndexingPipeline private constructor(private val context: Context) {
         reread: Boolean = false,
         changed: Boolean = false,
         quick: Boolean = false,
+        resumeDeferred: Boolean = false,
     ): Unit = withContext(Dispatchers.Default) {
 
         val t0 = System.currentTimeMillis()
@@ -176,10 +177,15 @@ class IndexingPipeline private constructor(private val context: Context) {
             timestamp = System.currentTimeMillis(),
             pHash = hash,
         )
-        prof.timedStage(ProfilerStage.ROOM) {
-            persister.persistImageShell(shellItem)
+        // A deferred read already has a committed first pass. Keep it searchable
+        // until its replacement (including any corrected digits) commits.
+        val continuing = resumeDeferred && existing != null && !changed
+        if (!continuing) {
+            prof.timedStage(ProfilerStage.ROOM) {
+                persister.persistImageShell(shellItem)
+            }
+            IndexMetrics.recordDuration(IndexMetrics.Timing.INDEX_FAST_COMMIT, System.currentTimeMillis() - t0)
         }
-        IndexMetrics.recordDuration(IndexMetrics.Timing.INDEX_FAST_COMMIT, System.currentTimeMillis() - t0)
 
         // What the picture looks like, for finding it by what is in it (photo search): the only
         // way a picture with no text on it can be found. The pixels are prepared now, while the
@@ -211,13 +217,19 @@ class IndexingPipeline private constructor(private val context: Context) {
             photo = itemType == ItemType.PHOTO,
             quick = quick,
             hindi = app == null || hindiByApp.shouldRead(app),
+            resumeDeferred = resumeDeferred,
         )
         val ocrText = content.ocrText
         val qrPayloads = content.qrPayloads
         content.hindiSeen?.let { seen -> app?.let { hindiByApp.record(it, seen) } }
-        val waitForCharger = deeperReads.mark(targetId, content.deeper)
-        val checkLater = hindiChecks.mark(targetId, content.hindiPutOff)
-        if (waitForCharger || checkLater) com.amar.vault.indexing.DeeperReadUpkeep.enqueue(context)
+        fun updateDeferredReads() {
+            val waitForCharger = deeperReads.mark(targetId, content.deeper)
+            val checkLater = hindiChecks.mark(targetId, content.hindiPutOff)
+            if ((waitForCharger || checkLater) && !com.amar.vault.indexing.ScanNow.active) {
+                com.amar.vault.indexing.DeeperReadUpkeep.enqueue(context)
+            }
+        }
+        if (!continuing) updateDeferredReads()
 
         val ocrMs = System.currentTimeMillis() - t1
         IndexMetrics.recordDuration(IndexMetrics.Timing.OCR, ocrMs)
@@ -238,6 +250,7 @@ class IndexingPipeline private constructor(private val context: Context) {
                 )))
                 persister.persistImageMetadata(targetId, emptyList(), emptyList())
             }
+            if (continuing) updateDeferredReads()
             IndexMetrics.increment(IndexMetrics.Event.INDEX_SUCCESS)
             val totalMs = System.currentTimeMillis() - t0
             IndexMetrics.recordDuration(IndexMetrics.Timing.INDEX_TOTAL, totalMs)
@@ -263,7 +276,7 @@ class IndexingPipeline private constructor(private val context: Context) {
         )
 
         prof.timedStage(ProfilerStage.ROOM) {
-            persister.persistImageShell(item)
+            persister.persistImageShell(item, keepMatchingVector = continuing)
         }
         IndexMetrics.recordDuration(IndexMetrics.Timing.INDEX_SEARCHABLE_COMMIT, System.currentTimeMillis() - t0)
 
@@ -290,7 +303,8 @@ class IndexingPipeline private constructor(private val context: Context) {
         val t2     = System.currentTimeMillis()
 
         VaultLog.d("IndexingPipeline", "Index Time: ${t2-t0}ms | OCR: ${metaStartTime-t1}ms | Meta Extraction: ${metaTime}ms")
-        com.amar.vault.vectors.TextVectorWorker.enqueue(context)
+        com.amar.vault.vectors.TextVectorWorker.changed(context, holdable = true)
+        if (continuing) updateDeferredReads()
 
         IndexMetrics.increment(IndexMetrics.Event.INDEX_SUCCESS)
         val totalMs = System.currentTimeMillis() - t0

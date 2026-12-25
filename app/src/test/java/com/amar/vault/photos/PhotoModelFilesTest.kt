@@ -45,6 +45,27 @@ class PhotoModelFilesTest {
 
     private fun File.text(name: String) = File(this, name).readText()
 
+    @Test fun optionalGraphRequiresItsExactQueryModelAndCanBeRestored() {
+        val dir = tmp.newFolder("photo-search")
+        val pack = apk(manifest("a", "photo-a.onnx"), "photo-a.onnx")
+        val files = PhotoModelFiles(dir, pack)
+        assertTrue(files.installFromApk())
+        assertEquals(null, files.tileModel())
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest("query".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val name = "tiles-$hash.onnx"
+        val assets = pack.files + (name to "variant")
+        val optional = PhotoModelFiles(dir, Apk(assets))
+        val graph = File(checkNotNull(optional.tileModel()).graph)
+        assertEquals("variant", graph.readText())
+        graph.writeText("incomplete")
+        assertEquals(null, PhotoModelFiles(dir, Apk(assets, setOf(name))).tileModel())
+        assertEquals("variant", File(checkNotNull(optional.tileModel()).graph).readText())
+        files.queryModel().writeText("different graph")
+        assertEquals(null, optional.tileModel())
+        assertEquals("query weights", dir.text("query.onnx_data"))
+    }
+
     @Test fun theFirstTimeEveryModelIsCopiedOut() {
         val dir = tmp.newFolder("photo-search")
         val files = PhotoModelFiles(dir, apk(manifest("a", "photo-a.onnx"), "photo-a.onnx"))

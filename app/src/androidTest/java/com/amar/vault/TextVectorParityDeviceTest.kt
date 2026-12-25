@@ -4,6 +4,8 @@ import android.util.Base64
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.amar.vault.benchmark.TextEncoderBenchmark
+import com.amar.vault.photos.PhotoModelFiles
+import com.amar.vault.photos.QueryEncoder
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -19,6 +21,45 @@ class TextVectorParityDeviceTest {
 
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app by lazy { instrumentation.targetContext.applicationContext }
+
+    @Test
+    fun batchesKeepEveryFloatOnThisDevice() {
+        val loaded = TextEncoderBenchmark.encoder(app)
+        if (BuildConfig.SHARED_Q4) checkNotNull(loaded) { "Tile parity needs the query model pack" }
+        assumeTrue("the model pack is not on this device", loaded != null)
+        loaded!!.first.use { enc ->
+            val samples = (1000..1127).map { i ->
+                val text = if (i % 2 == 0) "The electricity bill number $i is due next week"
+                    else "बिजली का बिल क्रमांक $i अगले हफ्ते भरना है"
+                enc.passageIds(null, text)
+            }
+            var compared = 0
+            val tiles = if (BuildConfig.SHARED_Q4) checkNotNull(PhotoModelFiles(app).tileModel()) else null
+            enc.PassageRun(trySix = true, tiles = tiles).use { pass ->
+                for ((width, bucket) in samples.groupBy { it.size }) {
+                    if (width > QueryEncoder.MAX_BATCH_WIDTH || bucket.size < 12) continue
+                    val inputs = bucket.take(12)
+                    val expected = inputs.map(enc::encodeIds)
+                    for (n in listOf(4, 2)) {
+                        val actual = inputs.chunked(n).chunked(pass.maxGroups).flatMap(pass::encodeGroups)
+                        assertEquals(expected.size, actual.size)
+                        expected.forEachIndexed { i, v ->
+                            assertTrue("width=$width size=$n row=$i", v.contentEquals(actual[i]))
+                            compared++
+                        }
+                    }
+                }
+                assertTrue("no repeated shapes exercised", compared > 0)
+                if (tiles != null) {
+                    assertTrue("native tile trial fell back", pass.usingTiles)
+                    assertEquals(0, pass.rejectedShapes)
+                    assertTrue("only reference vectors were returned", pass.batchedRows > 0)
+                }
+                android.util.Log.i("TextVectorParity", "compared=$compared threads=${pass.threads} " +
+                    "batched=${pass.batchedRows} parallel=${pass.parallelRows} rejectedShapes=${pass.rejectedShapes}")
+            }
+        }
+    }
 
     @Test
     fun storedTextVectorsMatchThePcReference() {

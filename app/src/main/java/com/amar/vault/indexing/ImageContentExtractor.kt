@@ -40,6 +40,7 @@ class ImageContentExtractor(
 ) {
 
     private val routes = ReadingRoutes(lines)
+    private val pendingScreens = PendingScreenReads()
 
     companion object {
         // Sprint P4 — tier-1 acceptance floor for the PDF escalation ladder. Pages
@@ -118,10 +119,8 @@ class ImageContentExtractor(
      * Run OCR and QR/barcode scanning concurrently and return both — the same parallel
      * dispatch `indexBitmap` performed inline (OCR on the inherited dispatcher, QR on IO).
      *
-     * [sourceId] (Sprint E1) is used only to label the OCR strategy-contribution report when
-     * instrumentation is enabled; it has no effect on the returned [ImageContent]. When
-     * instrumentation is disabled (production default) [recorder] is null and every timing
-     * wrapper below is a pure pass-through — output is byte-identical to the uninstrumented path.
+     * [sourceId] labels an instrumented read or identifies the pending quick read.
+     * Only a deferred continuation can consume the latter. Explicit rereads start fresh.
      */
     suspend fun extract(
         bitmap: Bitmap,
@@ -129,10 +128,11 @@ class ImageContentExtractor(
         photo: Boolean = false,
         quick: Boolean = false,
         hindi: Boolean = true,
+        resumeDeferred: Boolean = false,
     ): ImageContent {
         // Production Evaluation Mode: a real indexing pass is captured only when the dev
         // toggle is on (recorderOrNull() → non-null). Off = null recorder = pure pass-through.
-        val (content, report) = extractInternal(bitmap, sourceId, OcrInstrumentation.recorderOrNull(), photo, quick, hindi)
+        val (content, report) = extractInternal(bitmap, sourceId, OcrInstrumentation.recorderOrNull(), photo, quick, hindi, resumeDeferred)
         report?.let { OcrInstrumentation.publish(it) }
         return content
     }
@@ -160,11 +160,17 @@ class ImageContentExtractor(
         photo: Boolean = false,
         quick: Boolean = false,
         hindi: Boolean = true,
+        resumeDeferred: Boolean = false,
     ): Pair<ImageContent, OcrImageReport?> = coroutineScope {
         // Sprint E4 — record input geometry + whole-OCR wall time (observation only).
         recorder?.setInput(bitmap.width, bitmap.height)
         val tOcr = System.currentTimeMillis()
-        val ocrDeferred = async { if (photo) ScreenRead(readPhoto(bitmap, recorder)) else readScreen(bitmap, recorder, quick, hindi || !quick) }
+        val ocrDeferred = async {
+            if (photo) ScreenRead(readPhoto(bitmap, recorder))
+            else readScreen(bitmap, recorder, quick, hindi || !quick,
+                sourceId?.takeIf { recorder == null && (quick || resumeDeferred) &&
+                    !com.amar.vault.vectors.Sensitive.excludeFromIndex })
+        }
         val qrDeferred = async(Dispatchers.IO) { scanBarcode(bitmap) }
         val screen = ocrDeferred.await()
         val mergedOcr = screen.text
@@ -418,10 +424,12 @@ class ImageContentExtractor(
     // Aggressive multi-pass OCR
     // ════════════════════════════════════════════════════════════════════════
 
-    private suspend fun readScreen(bitmap: Bitmap, recorder: OcrStrategyRecorder?, quick: Boolean, readHindi: Boolean): ScreenRead {
+    private suspend fun readScreen(bitmap: Bitmap, recorder: OcrStrategyRecorder?, quick: Boolean, readHindi: Boolean,
+                                   pendingId: String?): ScreenRead {
         var deeper = false
         var hindiSeen: Boolean? = null
         var hindiPutOff = false
+        var raw: PendingScreenReads.Raw? = null
         val text = routes.read(ReadingRoutes.SCREENS, { readByLines(it, bitmap, recorder) }) {
             readWhole(
                 bitmap,
@@ -430,7 +438,14 @@ class ImageContentExtractor(
                 readHindi,
                 { seen -> hindiSeen = seen },
                 { hindiPutOff = true },
+                previous = if (!quick && pendingId != null) pendingScreens.take(pendingId, bitmap) else null,
+                remember = { raw = it },
             )
+        }
+        // An English-only screen awaiting a Hindi check usually has no more work
+        // for the English reader. Do not hash it or evict an actual deep read.
+        if (quick && pendingId != null && deeper) {
+            raw?.let { pendingScreens.remember(pendingId, bitmap, it) }
         }
         return ScreenRead(text, deeper, hindiSeen, hindiPutOff && !deeper)
     }
@@ -460,20 +475,23 @@ class ImageContentExtractor(
         readHindi: Boolean = true,
         hindiSeen: (Boolean) -> Unit = {},
         hindiLater: () -> Unit = {},
+        previous: PendingScreenReads.Raw?,
+        remember: (PendingScreenReads.Raw) -> Unit,
     ): String {
         var hiAsIs = ""
         var unsure = false
         var enFound: FoundText? = null
         var hiFound: FoundText? = null
         val asIs = timedStrategy(recorder, OcrStrategy.RAW) {
-            val en = process(mlKitEn, bitmap, IndexMetrics.Timing.OCR_MLKIT_EN, recorder)
+            val en = previous?.english ?: process(mlKitEn, bitmap, IndexMetrics.Timing.OCR_MLKIT_EN, recorder)
             val hi = if (readHindi || putOff == null) {
-                hindiBeside(bitmap, en, recorder).also { hindiSeen(showsHindi(it)) }
+                (previous?.hindi ?: hindiBeside(bitmap, en, recorder)).also { hindiSeen(showsHindi(it)) }
             } else {
                 IndexMetrics.increment(IndexMetrics.Event.IMAGE_OCR_HINDI_PUT_OFF)
                 hindiLater()
                 FoundText("", emptyList())
             }
+            if (putOff != null) remember(PendingScreenReads.Raw(en, hi.takeIf { readHindi }))
             enFound = en
             hiFound = hi
             unsure = hasUnsureLine(en) || hasUnsureLine(hi)

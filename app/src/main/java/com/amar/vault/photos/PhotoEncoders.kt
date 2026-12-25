@@ -20,13 +20,26 @@ import java.nio.LongBuffer
  *
  * Sessions are safe to run from several threads at once.
  */
-class QueryEncoder(modelPath: String, private val tokenizer: GemmaTokenizer, threads: Int = 4) : AutoCloseable {
+class QueryEncoder private constructor(
+    private val modelPath: String, private val tokenizer: GemmaTokenizer, threads: Int, library: String?,
+) : AutoCloseable {
+    constructor(modelPath: String, tokenizer: GemmaTokenizer, threads: Int = 4) :
+        this(modelPath, tokenizer, threads, null)
+
+    internal class Tiles(val graph: String, val library: String)
 
     private val env = OrtEnvironment.getEnvironment()
-    private val session: OrtSession = env.createSession(modelPath, OrtSession.SessionOptions().apply {
-        setIntraOpNumThreads(threads)
-        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-    })
+    // Keep the registered custom op library loaded until all session kernels are destroyed.
+    private val options = OrtSession.SessionOptions()
+    private val session: OrtSession = try {
+        options.setIntraOpNumThreads(threads)
+        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        if (library != null) options.registerCustomOpLibrary(library)
+        env.createSession(modelPath, options)
+    } catch (failure: Throwable) {
+        options.close()
+        throw failure
+    }
 
     /** The image/video/audio feature inputs the model has (given empty for a text query), and their width. */
     private val featureInputs: Map<String, Long> = session.inputInfo
@@ -48,32 +61,173 @@ class QueryEncoder(modelPath: String, private val tokenizer: GemmaTokenizer, thr
         return ids.copyOf(maxTokens).also { it[maxTokens - 1] = tokenizer.eos }
     }
 
-    fun encodeIds(ids: IntArray): FloatArray {
-        val shape = longArrayOf(1, ids.size.toLong())
+    internal val batches = CheckedBatches()
+
+    fun encodeIds(ids: IntArray): FloatArray = runIds(listOf(ids)).single()
+
+    /** Equal lengths only. Never change the sequence, mask, prompt or pooling. */
+    internal fun encodeBatch(rows: List<IntArray>) = checked(rows, this)
+
+    private fun checked(rows: List<IntArray>, reference: QueryEncoder): List<FloatArray> {
+        val width = rows.first().size
+        require(rows.all { it.size == width })
+        if (rows.size == 1) return listOf(reference.encodeIds(rows.single()))
+        require((rows.size == 2 || rows.size == 4) && width in 1..MAX_BATCH_WIDTH)
+        return batches.run(rows.size, width, { reference.encodeIds(rows[it]) }) { runIds(rows) }
+    }
+
+    /** A temporary session for a large backlog. Keep queries and all reference
+     * results on the original session. A phone with slower efficiency cores
+     * can lose throughput with six threads, so compare on actual inputs first. */
+    internal inner class PassageRun(
+        private var trySix: Boolean,
+        private val tryPair: Boolean = trySix && Runtime.getRuntime().availableProcessors() >= 8,
+        private val tiles: Tiles? = null,
+    ) : AutoCloseable {
+        // Keep the shipped model as the independent reference for every shape.
+        private var tiledBase: QueryEncoder? = null
+        val usingTiles get() = tiledBase != null
+        private val baseEncoder get() = tiledBase ?: this@QueryEncoder
+        private var pair: IndependentBatches? = null
+        private var primaryIsExtra = false
+        private val before = batches.batchedRows
+        private val rejectedBefore = batches.rejectedShapes
+        val maxGroups get() = if (pair != null) 6 else 1
+        val batchedRows get() = batches.batchedRows - before + (extra?.batches?.batchedRows ?: 0) +
+            (tiledBase?.batches?.batchedRows ?: 0)
+        val rejectedShapes get() = batches.rejectedShapes - rejectedBefore + (extra?.batches?.rejectedShapes ?: 0) +
+            (tiledBase?.batches?.rejectedShapes ?: 0)
+        var parallelRows = 0
+            private set
+        var trialNs = 0L
+            private set
+        var soloNs = 0L
+            private set
+        private var extra: QueryEncoder? = null
+        val threads get() = when {
+            pair != null -> "6+4"
+            primaryIsExtra -> "6"
+            else -> "4"
+        }
+
+        fun encode(rows: List<IntArray>): List<FloatArray> {
+            if (trySix && rows.size == 4) {
+                trySix = false
+                select(rows)
+            }
+            val chosen = if (primaryIsExtra) checkNotNull(extra) else baseEncoder
+            return chosen.checked(rows, this@QueryEncoder)
+        }
+
+        fun encodeGroups(groups: List<List<IntArray>>): List<FloatArray> {
+            val pool = pair
+            if (groups.size == 1 || pool == null) return groups.flatMap(::encode)
+            val fast = checkNotNull(extra)
+            val result = pool.run(groups, { fast.checked(it, this@QueryEncoder) },
+                { baseEncoder.checked(it, this@QueryEncoder) })
+            parallelRows += result.sumOf { it.size }
+            return result.flatten()
+        }
+
+        private fun select(rows: List<IntArray>) {
+            var candidate: QueryEncoder? = null
+            var four: QueryEncoder? = null
+            try {
+                val primary = if (tiles == null) this@QueryEncoder else
+                    QueryEncoder(tiles.graph, tokenizer, 4, tiles.library).also { four = it }
+                val other = QueryEncoder(tiles?.graph ?: modelPath, tokenizer, 6, tiles?.library)
+                candidate = other
+                val expected = rows.map(::encodeIds)
+                fun time(encoder: QueryEncoder): Long {
+                    val start = System.nanoTime()
+                    val result = encoder.runIds(rows)
+                    val ns = System.nanoTime() - start
+                    check(result.indices.all { result[it].contentEquals(expected[it]) })
+                    return ns
+                }
+                time(primary)
+                time(other)
+                val base = time(primary) + time(primary)
+                val trial = time(other) + time(other)
+                val faster = trial < base * 0.9
+                if (tryPair) {
+                    val pool = IndependentBatches()
+                    try {
+                        // Compare the same six tensors with one and two sessions.
+                        // Include contention and check both engines against singles.
+                        val groups = List(6) { it }
+                        val chosen = if (faster) other else primary
+                        val start = System.nanoTime()
+                        repeat(groups.size) { time(chosen) }
+                        soloNs = System.nanoTime() - start
+                        val together = System.nanoTime()
+                        pool.run(groups, { time(other) }, { time(primary) })
+                        trialNs = System.nanoTime() - together
+                        if (trialNs < soloNs * 0.95) pair = pool
+                    } finally {
+                        if (pair == null) pool.close()
+                    }
+                }
+                tiledBase = four
+                four = null
+                if (faster || pair != null) {
+                    primaryIsExtra = faster
+                    extra = other
+                    candidate = null
+                }
+            } catch (cancel: java.util.concurrent.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // Unsupported shapes, memory limits or a mismatch leave the original session in use.
+            } finally {
+                candidate?.close()
+                four?.close()
+            }
+        }
+
+        override fun close() {
+            pair?.close()
+            extra?.close()
+            tiledBase?.close()
+        }
+    }
+
+    private fun runIds(rows: List<IntArray>): List<FloatArray> {
+        val width = rows.first().size
+        val shape = longArrayOf(rows.size.toLong(), width.toLong())
+        val ids = LongArray(rows.size * width)
+        for ((i, row) in rows.withIndex()) {
+            for (j in row.indices) ids[i * width + j] = row[j].toLong()
+        }
         val tensors = ArrayList<OnnxTensor>()
         try {
             val inputs = HashMap<String, OnnxTensor>()
-            inputs["input_ids"] = OnnxTensor.createTensor(env, LongBuffer.wrap(LongArray(ids.size) { ids[it].toLong() }), shape).also(tensors::add)
+            inputs["input_ids"] = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape).also(tensors::add)
             inputs["attention_mask"] = OnnxTensor.createTensor(env, LongBuffer.wrap(LongArray(ids.size) { 1L }), shape).also(tensors::add)
             for ((name, width) in featureInputs) {
                 inputs[name] = OnnxTensor.createTensor(env, FloatBuffer.allocate(0), longArrayOf(0, width)).also(tensors::add)
             }
             session.run(inputs, setOf(OUTPUT)).use { out ->
                 @Suppress("UNCHECKED_CAST")
-                val v = (out[0].value as Array<FloatArray>)[0]
-                return PhotoVectors.normalized(v)
+                val vectors = out[0].value as Array<FloatArray>
+                check(vectors.size == rows.size)
+                return vectors.map(PhotoVectors::normalized)
             }
         } finally {
             tensors.forEach { it.close() }
         }
     }
 
-    override fun close() = session.close()
+    override fun close() {
+        try { session.close() } finally { options.close() }
+    }
 
     companion object {
         /** EmbeddingGemma 2's prompt for a search query; photos are embedded without one. */
         const val PROMPT = "task: search result | query: "
         const val PASSAGE_TOKENS = 384
+        // At most 192 tokens in one inference. Larger shapes can change CPU kernels.
+        internal const val MAX_BATCH_WIDTH = 48
         private const val CHARS_PER_TOKEN_CAP = 8
         private const val OUTPUT = "sentence_embedding"
 

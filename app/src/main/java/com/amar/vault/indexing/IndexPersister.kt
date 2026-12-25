@@ -61,11 +61,20 @@ class IndexPersister(private val db: VaultDatabase) {
     }
 
     /** Staged image path: make/refresh the row visible without touching metadata. */
-    suspend fun persistImageShell(item: VaultItem) {
+    suspend fun persistImageShell(item: VaultItem, keepMatchingVector: Boolean = false) {
         val item = guarded(item)
         db.withTransaction {
+            val unchanged = keepMatchingVector && item.itemType.isImage &&
+                item.parentDocumentId == null && item.ocrText.isNotBlank() &&
+                vaultDao.getByIds(listOf(item.id)).singleOrNull()?.let { old ->
+                    old.itemType.isImage && old.parentDocumentId == null && old.ocrText == item.ocrText
+                } == true
             vaultDao.insert(item)
-            derived(listOf(item))
+            if (unchanged) {
+                db.textVectorDao().deleteMismatched(item.id,
+                    com.amar.vault.vectors.TextPassages.hash(null, item.ocrText.trim()))
+            }
+            derived(listOf(item), replaceVectors = !unchanged)
         }
     }
 
@@ -164,11 +173,11 @@ class IndexPersister(private val db: VaultDatabase) {
     private fun guarded(item: VaultItem): VaultItem =
         if (com.amar.vault.vectors.Sensitive.excludeFromIndex) item.copy(ocrText = com.amar.vault.vectors.Sensitive.forIndex(item.ocrText)) else item
 
-    private suspend fun derived(rows: List<VaultItem>) {
+    private suspend fun derived(rows: List<VaultItem>, replaceVectors: Boolean = true) {
         if (rows.isEmpty()) return
         val ids = rows.map { it.id }
         ids.chunked(500).forEach { some ->
-            db.textVectorDao().deleteRows(some)
+            if (replaceVectors) db.textVectorDao().deleteRows(some)
             db.factDao().deleteRows(some)
         }
         val facts = rows.flatMap { com.amar.vault.vectors.FactsStage.of(it) }
