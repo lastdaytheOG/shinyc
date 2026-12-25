@@ -88,7 +88,6 @@ object IndexMetrics {
         // metadata/vector enrichment. These are wall-clock checkpoints from index start.
         const val INDEX_FAST_COMMIT = "index.fast_commit_ms"
         const val INDEX_SEARCHABLE_COMMIT = "index.searchable_commit_ms"
-        const val INDEX_DECODE_WAIT = "index.decode_wait_ms"
         // Sprint P1.1 — PDF extraction sub-stages (all nested inside DOC_EXTRACT;
         // never sum them WITH it). One sample per document: the per-page stages are
         // sub-millisecond on trusted pages, so PdfFormatExtractor accumulates nanos

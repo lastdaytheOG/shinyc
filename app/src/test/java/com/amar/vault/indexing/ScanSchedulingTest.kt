@@ -12,7 +12,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.random.Random
 
 @RunWith(RobolectricTestRunner::class)
@@ -41,38 +40,6 @@ class ScanSchedulingTest {
         assertTrue(thrown.isFailure)
         assertFalse(ScanNow.active)
         assertEquals(1, followUps)
-    }
-
-    @Test
-    fun picturesComeInOrderAndEachIsOpenedOnce() = runBlocking {
-        val opened = CopyOnWriteArrayList<Int>()
-        val ahead = DecodeAhead<Int, String>(this, { true }) { opened += it; if (it == 3) null else "p$it" }
-        val given = (0 until 6).map { i -> ahead.take(i).also { ahead.start((i + 1).takeIf { n -> n < 6 }) } }
-        assertEquals(listOf("p0", "p1", "p2", null, "p4", "p5"), given)
-        assertEquals(listOf(0, 1, 2, 3, 4, 5), opened.sorted())
-    }
-
-    @Test
-    fun aPictureThatDidNotFitAheadIsOpenedAgainOnItsOwn() = runBlocking {
-        val opened = CopyOnWriteArrayList<Int>()
-        val ahead = DecodeAhead<Int, String>(this, { true }) {
-            opened += it
-            if (it == 1 && opened.count { n -> n == 1 } == 1) throw OutOfMemoryError() else "p$it"
-        }
-        assertEquals("p0", ahead.take(0))
-        ahead.start(1)
-        assertEquals("p1", ahead.take(1))
-        assertEquals(listOf(0, 1, 1), opened.toList())
-    }
-
-    @Test
-    fun nothingIsOpenedAheadWithoutRoom() = runBlocking {
-        val opened = CopyOnWriteArrayList<Int>()
-        val ahead = DecodeAhead<Int, String>(this, { false }) { opened += it; "p$it" }
-        ahead.start(1)
-        assertTrue(opened.isEmpty())
-        assertEquals("p1", ahead.take(1))
-        assertEquals(listOf(1), opened.toList())
     }
 
     @Test

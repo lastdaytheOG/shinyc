@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** At most one waiting successor per process. A late callback must not clear its successor. */
@@ -56,7 +57,8 @@ class TextVectorWorker(context: Context, params: WorkerParameters) : CoroutineWo
         // Release the pending slot before reading the database. A commit racing the
         // last SELECT is then guaranteed a successor, even if this pass misses it.
         signals.release(id)
-        val audit = !inputData.getBoolean(KEY_INCREMENTAL, false)
+        val audit = auditOwed.getAndSet(false) || !inputData.getBoolean(KEY_INCREMENTAL, false)
+        if (waitsForScan(audit)) return Result.success()
         val search = photoSearchOf(app)
         if (!search.isReady || !search.install()) return Result.success()
         val indexer = TextVectorIndexer(VaultDatabase.get(app), search)
@@ -70,10 +72,10 @@ class TextVectorWorker(context: Context, params: WorkerParameters) : CoroutineWo
         val until = SystemClock.elapsedRealtime() + DeeperReadUpkeep.SLICE_MS
         val over = { SystemClock.elapsedRealtime() >= until }
         val hold = if (Pacing.charging(app)) DeeperReadUpkeep.expected(app) else emptySet()
-        val first = indexer.run(1, audit = audit, hold = hold, shouldStop = { isStopped || over() || Pacing.tooHot(app) }) { done, left ->
+        val first = indexer.run(1, audit = audit, hold = hold, shouldStop = { isStopped || ScanNow.active || over() || Pacing.tooHot(app) }) { done, left ->
             setProgress(workDataOf(KEY_DONE to done, KEY_LEFT to left, KEY_TIER to 1))
         }
-        if (first.remaining < 0 || isStopped) return Result.success()
+        if (first.remaining < 0 || isStopped || waitsForScan(audit)) return Result.success()
         if (first.remaining > 0) {
             // New items can arrive while a snapshot is being embedded. They need a
             // normal follow-up, not the two-minute thermal/model-error delay.
@@ -85,9 +87,10 @@ class TextVectorWorker(context: Context, params: WorkerParameters) : CoroutineWo
             enqueueOnCharge(app)
             return Result.success()
         }
-        val second = indexer.run(2, audit = false, hold = hold, shouldStop = { isStopped || over() || Pacing.tooHot(app) || (!all && !Pacing.charging(app)) }) { done, left ->
+        val second = indexer.run(2, audit = false, hold = hold, shouldStop = { isStopped || ScanNow.active || over() || Pacing.tooHot(app) || (!all && !Pacing.charging(app)) }) { done, left ->
             setProgress(workDataOf(KEY_DONE to done, KEY_LEFT to left, KEY_TIER to 2))
         }
+        if (waitsForScan(audit)) return Result.success()
         if (second.remaining > 0 && !isStopped) {
             when {
                 !all && !Pacing.charging(app) -> enqueueOnCharge(app)
@@ -105,6 +108,12 @@ class TextVectorWorker(context: Context, params: WorkerParameters) : CoroutineWo
         return Result.success()
     }
 
+    private fun waitsForScan(audit: Boolean): Boolean {
+        if (!ScanNow.active) return false
+        if (audit) auditOwed.set(true)
+        return true
+    }
+
     companion object {
         private const val TAG = "TextVectorWorker"
         const val WORK_NAME = "text_vectors"
@@ -118,12 +127,14 @@ class TextVectorWorker(context: Context, params: WorkerParameters) : CoroutineWo
         private val signals = PendingVectorWork()
         private const val HOLD_AT_MOST = 1024
         private val heldBack = AtomicInteger()
+        private val auditOwed = AtomicBoolean()
 
         // IndexPersister invalidates the previous vector in the row's write transaction.
         // The missing vectors are the durable queue. One signal covers all the writes
         // up to the next worker start. A process restart always schedules a full audit.
         fun changed(context: Context, holdable: Boolean = false) {
-            if (holdable && (ScanNow.active || DeeperReadUpkeep.reading) &&
+            if (ScanNow.active) return
+            if (holdable && DeeperReadUpkeep.reading &&
                 heldBack.incrementAndGet() < HOLD_AT_MOST) return
             heldBack.set(0)
             val id = signals.reserve() ?: return
