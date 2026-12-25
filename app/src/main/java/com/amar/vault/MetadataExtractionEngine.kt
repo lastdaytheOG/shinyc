@@ -97,6 +97,7 @@ object MetadataExtractionEngine {
                     
                     if (year in 1970..2100 && month in 1..12 && day in 1..31) {
                         val c = java.util.Calendar.getInstance()
+                        c.clear()
                         c.set(year, month - 1, day, 0, 0, 0)
                         val timeMs = c.timeInMillis
                         buffer.addCandidate("DATE", timeMs.toString(), 1.0f, "regex", timestampValue = timeMs)
