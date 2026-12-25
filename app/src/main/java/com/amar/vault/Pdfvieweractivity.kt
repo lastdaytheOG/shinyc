@@ -16,7 +16,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTransformGestures
+import android.util.LruCache
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -46,6 +51,7 @@ import com.amar.vault.ui.VaultStrings
 import com.amar.vault.ui.components.search.withQueryWordsMarked
 import com.amar.vault.ui.theme.AmarTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -183,6 +189,8 @@ private fun PdfViewerScreen(
 
     var renderer by remember { mutableStateOf<PdfRenderer?>(null) }
     var pageCount by remember { mutableIntStateOf(0) }
+    var pageShapes by remember { mutableStateOf<List<Float>>(emptyList()) }
+    val drawnPages = remember { LruCache<Int, Bitmap>(8) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     var password by remember { mutableStateOf<String?>(null) }
@@ -241,6 +249,10 @@ private fun PdfViewerScreen(
                     copy.delete()
                     PdfRenderer(unlocked)
                 }
+                pageShapes = (0 until pdfRenderer.pageCount).map { i ->
+                    pdfRenderer.openPage(i).use { it.width.toFloat() / it.height.coerceAtLeast(1) }
+                }
+                drawnPages.evictAll()
                 pageCount = pdfRenderer.pageCount
                 renderer = pdfRenderer
             } catch (e: Exception) {
@@ -381,9 +393,11 @@ private fun PdfViewerScreen(
                         contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = spaceAfterLastPage),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(pageCount) { pageIndex ->
+                        items(pageCount, key = { it }) { pageIndex ->
                             PdfPageCard(
                                 renderer = renderer!!,
+                                drawnPages = drawnPages,
+                                shape = pageShapes.getOrNull(pageIndex) ?: 0.707f,
                                 renderLock = renderLock,
                                 pageIndex = pageIndex,
                                 isTargetPage = pageIndex == targetPage - 1,
@@ -442,6 +456,8 @@ private fun PdfViewerScreen(
 @Composable
 private fun PdfPageCard(
     renderer: PdfRenderer,
+    drawnPages: LruCache<Int, Bitmap>,
+    shape: Float,
     renderLock: Mutex,
     pageIndex: Int,
     isTargetPage: Boolean,
@@ -451,7 +467,8 @@ private fun PdfPageCard(
 ) {
     val lang = LocalAppLanguage.current
     val isMatch = isTargetPage && searchQuery.isNotBlank()
-    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var bitmap by remember(renderer) { mutableStateOf<Bitmap?>(drawnPages.get(pageIndex)) }
+    val widthPx = LocalContext.current.resources.displayMetrics.widthPixels
     var match by remember { mutableStateOf(PageMatch.NONE) }
     var pictureTop by remember { mutableFloatStateOf(0f) }
     var pictureHeight by remember { mutableFloatStateOf(0f) }
@@ -473,21 +490,21 @@ private fun PdfPageCard(
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(pageIndex) {
+    LaunchedEffect(renderer, pageIndex) {
+        if (bitmap != null) return@LaunchedEffect
         withContext(Dispatchers.IO) {
             try {
                 bitmap = renderLock.withLock {
+                    ensureActive()
                     val page = renderer.openPage(pageIndex)
                     try {
-                        val scaleFactor = 2
-                        val bmp = Bitmap.createBitmap(
-                            page.width * scaleFactor,
-                            page.height * scaleFactor,
-                            Bitmap.Config.ARGB_8888
-                        )
+                        val w = widthPx.coerceIn(480, 1440)
+                        val h = (w * page.height.toFloat() / page.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         val canvas = Canvas(bmp)
                         canvas.drawColor(android.graphics.Color.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        drawnPages.put(pageIndex, bmp)
                         bmp
                     } finally {
                         page.close()
@@ -547,24 +564,33 @@ private fun PdfPageCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(
-                        if (bitmap != null) bitmap!!.width.toFloat() / bitmap!!.height
-                        else 0.707f
-                    )
+                    .aspectRatio(shape)
                     .onGloballyPositioned {
                         pictureTop = it.positionInParent().y
                         pictureHeight = it.size.height.toFloat()
                     }
                     .pointerInput(Unit) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            scale = (scale * zoom).coerceIn(1f, 4f)
-                            if (scale > 1f) {
-                                offsetX += pan.x
-                                offsetY += pan.y
-                            } else {
-                                offsetX = 0f
-                                offsetY = 0f
-                            }
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                val fingers = event.changes.count { it.pressed }
+                                if (fingers >= 2 || scale > 1f) {
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    scale = (scale * zoom).coerceIn(1f, 4f)
+                                    if (scale > 1f) {
+                                        val maxX = size.width * (scale - 1f) / 2f
+                                        val maxY = size.height * (scale - 1f) / 2f
+                                        offsetX = (offsetX + pan.x).coerceIn(-maxX, maxX)
+                                        offsetY = (offsetY + pan.y).coerceIn(-maxY, maxY)
+                                    } else {
+                                        offsetX = 0f
+                                        offsetY = 0f
+                                    }
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
+                            } while (event.changes.any { it.pressed })
                         }
                     },
                 contentAlignment = Alignment.Center,

@@ -21,8 +21,10 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
 import com.amar.vault.retrieval.MeaningHit
+import com.amar.vault.retrieval.MeaningGate
 import com.amar.vault.retrieval.MeaningRetriever
 import com.amar.vault.retrieval.MeaningScan
+import com.amar.vault.vectors.PassageBatchEncoder
 
 /**
  * Searching pictures by what is in them: the one owner of photo search's models, of the vectors
@@ -128,8 +130,18 @@ class PhotoSearch(private val context: Context, private val db: VaultDatabase) :
 
     /** Starts loading the models now, so the first search does not wait for them. */
     fun warmUp() {
-        if (ENGINE && index == null && failed == null && (files.present() || files.bundled())) {
-            loader.launch { ensureLoaded() }
+        if (isReady && textIndex == null) {
+            // Share the load with searches. Typing another character must not restart a
+            // large Room read or make a cold index consume the whole query deadline.
+            loader.launch {
+                try {
+                    textIndex()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    VaultLog.w(TAG, "Text index warm-up failed: ${e.message}")
+                }
+            }
         }
     }
 
@@ -208,6 +220,34 @@ class PhotoSearch(private val context: Context, private val db: VaultDatabase) :
         return v
     }
 
+    override fun batchEncoder(pending: Int): PassageBatchEncoder? {
+        val current = query ?: return null
+        val headroom = if (pending >= 1024 && Runtime.getRuntime().availableProcessors() >= 6) {
+            val memory = android.app.ActivityManager.MemoryInfo()
+            context.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(memory)
+            if (memory.lowMemory) 0L else memory.availMem - memory.threshold
+        } else 0L
+        val gib = 1024L * 1024 * 1024
+        val tiles = if (com.amar.vault.BuildConfig.SHARED_Q4 && headroom >= 2 * gib)
+            files.tileModel() else null
+        val pass = current.PassageRun(headroom >= gib, tiles = tiles)
+        return object : PassageBatchEncoder {
+            override fun close() = pass.close()
+            override fun tokens(title: String?, text: String) = current.passageIds(title, text)
+
+            override val maxGroups get() = pass.maxGroups
+            override suspend fun encode(rows: List<IntArray>) = encodeGroups(listOf(rows))
+            override suspend fun encodeGroups(groups: List<List<IntArray>>) = encodeLock.withLock {
+                withContext(Dispatchers.Default) {
+                    sessions.read {
+                        // A model release invalidates token ids. Leave these rows pending.
+                        if (query === current) pass.encodeGroups(groups) else null
+                    }
+                }
+            }
+        }
+    }
+
     override suspend fun embedPassage(title: String?, text: String, maxTokens: Int): FloatArray? {
         if (!ensureLoaded()) return null
         return encodeLock.withLock { withContext(Dispatchers.Default) { sessions.read { query?.passage(title, text, maxTokens) } } }
@@ -276,18 +316,18 @@ class PhotoSearch(private val context: Context, private val db: VaultDatabase) :
     val meaning: MeaningRetriever = object : MeaningRetriever {
         override val isReady: Boolean get() = this@PhotoSearch.isReady
 
+        override suspend fun prepare() {
+            textIndex()
+        }
+
         override suspend fun scan(query: String, @Suppress("UNUSED_PARAMETER") k: Int, only: ((String) -> Boolean)?): MeaningScan? {
             val v = queryVector(query) ?: return null
             val idx = textIndex() ?: return null
             return withContext(Dispatchers.Default) {
                 // Apply the size-independent bar while scanning all stored passages. Taking the
                 // top k first made a correct passage disappear whenever unrelated scores changed.
-                val found = idx.scanMatches(v, only) { score, margin ->
-                    score >= com.amar.vault.VaultConfig.Retrieval.MEANING_FIXED_SCORE &&
-                        margin >= com.amar.vault.VaultConfig.Retrieval.MEANING_FIXED_MARGIN
-                }
-                val hits = found.matches.sortedByDescending { it.score }
-                    .map { MeaningHit(it.itemId, it.score, it.margin) }
+                val found = idx.scanMatches(v, only, MeaningGate(query = query)::candidate)
+                val hits = found.matches.map { MeaningHit(it.itemId, it.score, it.margin) }
                 MeaningScan(hits, found.mean, found.deviation, found.count, textCoverage)
             }
         }
@@ -414,6 +454,34 @@ class PhotoModelFiles internal constructor(
     fun tokenizer(): File = File(dir, TOKENIZER)
     fun queryModel(): File = File(dir, manifest()!!.queryModel)
     fun photoModel(): File = File(dir, manifest()!!.photoModel)
+
+    // Only use a graph built from this exact original. The variant lives next
+    // to the model and resolves the *same* external data, never a second copy.
+    internal fun tileModel(): QueryEncoder.Tiles? = synchronized(this) {
+        if (manifest()?.queryModel != "query.onnx") return null
+        try {
+            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(queryModel().readBytes())
+                .joinToString("") { "%02x".format(it) }
+            val name = "tiles-$hash.onnx"
+            if (name !in apk.list()) return null
+            val graph = File(dir, name)
+            val bytes = apk.open(name).use { it.readBytes() }
+            if (!graph.isFile || !graph.readBytes().contentEquals(bytes)) {
+                val tmp = File.createTempFile("tiles-", ".part", dir)
+                try {
+                    tmp.writeBytes(bytes)
+                    java.nio.file.Files.move(tmp.toPath(), graph.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                } finally {
+                    tmp.delete()
+                }
+            }
+            QueryEncoder.Tiles(graph.absolutePath, System.mapLibraryName("vault_tiles"))
+        } catch (_: java.io.IOException) {
+            null
+        }
+    }
 
     /**
      * Copies the models [manifestText] names out of the APK, each file whole or not at all (written

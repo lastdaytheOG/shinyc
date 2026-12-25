@@ -74,7 +74,9 @@ class IndexingForegroundService : Service() {
                 val pipeline = IndexingPipeline.getInstance(applicationContext)
                 val policy = com.amar.vault.indexing.MemoryAwareBatchPolicy(applicationContext)
 
-                engine.process(
+                com.amar.vault.indexing.ScanNow.during(
+                    after = { com.amar.vault.vectors.TextVectorWorker.changed(applicationContext) },
+                ) { engine.process(
                     candidates = candidates,
                     policy = policy,
                     isActive = { isRunning },
@@ -99,7 +101,7 @@ class IndexingForegroundService : Service() {
                         // ELITE FIX: Native Android Progress Bar
                         updateNotification("Processing...", processed, total)
                     },
-                )
+                ) }
 
                 if (isRunning) {
                     updateNotification("✓ Successfully indexed $processed photos", total, total)

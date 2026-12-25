@@ -60,6 +60,9 @@ interface TextVectorDao {
     @Query("DELETE FROM text_vectors WHERE rowId IN (:rowIds)")
     suspend fun deleteRows(rowIds: List<String>): Int
 
+    @Query("DELETE FROM text_vectors WHERE rowId = :rowId AND (part != 0 OR textHash != :hash)")
+    suspend fun deleteMismatched(rowId: String, hash: String): Int
+
     @Query("DELETE FROM text_vectors WHERE model = :model AND rowId = :rowId AND part = :part")
     suspend fun delete(model: String, rowId: String, part: Int): Int
 
@@ -71,9 +74,7 @@ interface TextVectorDao {
 
     @Query(
         """
-        SELECT v.id AS id, v.ocrText AS ocrText, v.sourceFile AS sourceFile, v.title AS title,
-               v.parentDocumentId AS parentDocumentId, v.pageNum AS pageNum, v.chunkIndex AS chunkIndex,
-               v.itemType AS itemType, v.timestamp AS timestamp
+        SELECT v.id
         FROM vault_items v
         LEFT JOIN coverage c ON c.itemId = COALESCE(v.parentDocumentId, v.id)
         WHERE length(trim(v.ocrText)) >= :minChars
@@ -82,10 +83,9 @@ interface TextVectorDao {
                 SELECT 1 FROM vault_items p WHERE p.parentDocumentId = v.parentDocumentId
                   AND p.pageNum = v.pageNum AND p.chunkIndex < v.chunkIndex))
         ORDER BY COALESCE(c.priority, 0) DESC, v.timestamp DESC, v.id
-        LIMIT :limit
         """
     )
-    suspend fun rowsWithout(model: String, tier: Int, minChars: Int, limit: Int): List<RowToEmbed>
+    suspend fun pendingIds(model: String, tier: Int, minChars: Int): List<String>
 
     @Query(
         """
@@ -148,7 +148,8 @@ interface CoverageDao {
             SELECT COALESCE(v.parentDocumentId, v.id) AS item,
                    SUM(CASE WHEN length(trim(v.ocrText)) >= :minChars THEN 1 ELSE 0 END) AS total,
                    SUM(CASE WHEN length(trim(v.ocrText)) >= :minChars AND EXISTS (SELECT 1 FROM text_vectors t WHERE t.rowId = v.id AND t.model = :model) THEN 1 ELSE 0 END) AS withVector
-            FROM vault_items v WHERE COALESCE(v.parentDocumentId, v.id) IN (:items)
+            FROM vault_items v WHERE v.parentDocumentId IN (:items)
+                OR (v.parentDocumentId IS NULL AND v.id IN (:items))
             GROUP BY COALESCE(v.parentDocumentId, v.id)
         ) d
         """

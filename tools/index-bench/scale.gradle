@@ -1,0 +1,10 @@
+// Opt-in desktop bench. Always run again, including when only the local model/data changed.
+allprojects {
+    tasks.withType(Test).configureEach {
+        inputs.property("indexBench", System.getenv("VAULT_INDEX_BENCH") ?: "off")
+        if (System.getenv("VAULT_INDEX_BENCH")) outputs.upToDateWhen { false }
+        testLogging.showStandardStreams = true
+        maxHeapSize = "1700m"
+        if (System.getenv("VAULT_BENCH_JAVA")) executable = System.getenv("VAULT_BENCH_JAVA")
+    }
+}

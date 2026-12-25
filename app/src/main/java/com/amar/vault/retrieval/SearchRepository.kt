@@ -2,6 +2,9 @@ package com.amar.vault.retrieval
 
 import com.amar.vault.VaultDatabase
 import com.amar.vault.VaultItem
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 
 /**
  * The only component that touches Room for retrieval. It owns hydration and
@@ -11,6 +14,9 @@ import com.amar.vault.VaultItem
 interface SearchRepository {
     suspend fun getByIds(ids: List<String>): List<VaultItem>
     suspend fun allItemsSnapshot(): List<VaultItem>
+
+    /** Repeatable, newest first. A second pass is only needed for missing spellings. */
+    suspend fun scanBatches(): Flow<List<VaultItem>> = flowOf(allItemsSnapshot())
 
     suspend fun inSnapshotOrder(ids: List<String>): List<VaultItem> = getByIds(ids)
 
@@ -47,7 +53,17 @@ class VaultSearchRepository(private val db: VaultDatabase) : SearchRepository {
     private val metaDao get() = db.vaultMetadataDao()
 
     override suspend fun getByIds(ids: List<String>): List<VaultItem> =
-        if (ids.isEmpty()) emptyList() else vaultDao.getByIds(ids)
+        ids.distinct().chunked(900).flatMap { vaultDao.getByIds(it) }
+
+    override suspend fun scanBatches(): Flow<List<VaultItem>> {
+        // Keep only ids across batches. Loading all OCR text at once can exhaust the heap.
+        val ids = vaultDao.idsInSnapshotOrder()
+        return flow {
+            for (start in ids.indices step 400) {
+                emit(vaultDao.getByIdsInSnapshotOrder(ids.subList(start, minOf(start + 400, ids.size))))
+            }
+        }
+    }
 
     override suspend fun allItemsSnapshot(): List<VaultItem> = vaultDao.getAll()
 
@@ -84,7 +100,7 @@ class VaultSearchRepository(private val db: VaultDatabase) : SearchRepository {
     override suspend fun effectiveDates(items: List<VaultItem>): Map<String, Long> {
         if (items.isEmpty()) return emptyMap()
         val ids = items.map { it.id }
-        val firstDateByItem = metaDao.getByItemIds(ids)
+        val firstDateByItem = ids.chunked(900).flatMap { metaDao.getByItemIds(it) }
             .asSequence()
             .filter { it.type == "DATE" }
             .groupBy { it.vaultItemId }

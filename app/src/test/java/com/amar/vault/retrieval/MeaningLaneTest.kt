@@ -2,6 +2,8 @@ package com.amar.vault.retrieval
 
 import com.amar.vault.ItemType
 import com.amar.vault.VaultItem
+import com.amar.vault.photos.PhotoIndex
+import com.amar.vault.photos.PhotoVectors
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,7 +30,8 @@ class MeaningLaneTest {
     )
 
     private class Repo(private val all: List<VaultItem>) : SearchRepository {
-        override suspend fun getByIds(ids: List<String>) = all.filter { it.id in ids }.sortedBy { it.id }
+        private val byId = all.associateBy { it.id }
+        override suspend fun getByIds(ids: List<String>) = ids.mapNotNull(byId::get).sortedBy { it.id }
         override suspend fun allItemsSnapshot() = all
         override suspend fun dateRangeItemIds(startMs: Long, endMs: Long) = emptyList<String>()
         override suspend fun itemIdsHavingDate() = emptySet<String>()
@@ -133,5 +136,154 @@ class MeaningLaneTest {
         assertTrue(service(Meaning(noLead, scanned = 5, margin = 0.01f)).retrieve(RetrievalRequest("rent refund")).meaning!!.shown.isEmpty())
         assertEquals("a clear anchor margin is enough without a lead", 2,
             service(Meaning(noLead, scanned = 5, margin = 0.2f)).retrieve(RetrievalRequest("rent refund")).meaning!!.shown.size)
+    }
+
+    @Test
+    fun specificParaphraseSurvivesElevenThousandGenericPassages() = runBlocking {
+        val query = "when is rent returned"
+        val gate = MeaningGate(query = query)
+        val index = PhotoIndex(3, listOf(floatArrayOf(1f, 0f, 0f)))
+        fun put(id: String, generic: Float, score: Float) {
+            val rest = kotlin.math.sqrt(1f - generic * generic - score * score)
+            val (bytes, scale) = PhotoVectors.quantize(floatArrayOf(generic, score, rest))
+            index.put(id, bytes, scale)
+        }
+        val meaning = object : MeaningRetriever {
+            override val isReady = true
+            override suspend fun scan(query: String, k: Int, only: ((String) -> Boolean)?): MeaningScan {
+                val found = index.scanMatches(floatArrayOf(0f, 1f, 0f), only, gate::candidate)
+                assertEquals(1, found.matches.size)
+                return MeaningScan(found.matches.map { MeaningHit(it.itemId, it.score, it.margin) },
+                    found.mean, found.deviation, found.count, 1f)
+            }
+        }
+        put("lease_chunk0", 0.61f, 0.71f)
+        val request = RetrievalRequest(query)
+        val before = service(meaning).retrieve(request).meaning!!
+        repeat(11000) { put("generic$it", 0.70f, 0.59f) }
+        val after = service(meaning).retrieve(request).meaning!!
+        assertEquals(listOf("lease_chunk0"), after.shown.map { it.item.id })
+        assertEquals(Groups.meaningChance(before), Groups.meaningChance(after), 0.0)
+        assertFalse(MeaningGate(query = "rent").accepts(0.71f, 0.10f))
+    }
+
+    @Test
+    fun aSpecificAnswerCanOutrankTenThousandHigherCosines() = runBlocking {
+        val query = "when does the landlord return my deposit"
+        val target = row("lease", "The landlord must repay your deposit in thirty days")
+        val noise = List(10000) { row("noise$it", "A picture of a house on a street") }
+        val hits = noise.map { MeaningHit(it.id, 0.70f, -0.015f) } + MeaningHit(target.id, 0.65f, 0.0f)
+        val scan = MeaningScan(hits, 0.5f, 0.04f, hits.size, 1f)
+        val repo = Repo(noise + target)
+        val gate = MeaningGate(query = query)
+        // Two shared content words rescue the passage even with little anchor margin.
+        val result = MeaningLane.resolve(scan, repo, MeaningRetriever.NONE, null, true, gate)
+        assertTrue(result.shown.size in 1..5)
+        assertEquals(target.id, result.shown.first().item.id)
+        assertEquals(gate.limit, result.closest.size)
+        val stale = Meaning(emptyList(), stale = setOf(target.id))
+        assertTrue(MeaningLane.resolve(scan, repo, stale, null, true, gate).shown.isEmpty())
+        assertTrue(MeaningLane.resolve(scan, repo, MeaningRetriever.NONE, { it.id != target.id }, true, gate).shown.isEmpty())
+    }
+
+    @Test
+    fun translationCanQualifyWithoutSharedWords() = runBlocking {
+        val item = row("lease", "The landlord must repay your deposit in thirty days")
+        val hit = MeaningHit(item.id, 0.71f, 0.06f)
+        val scan = MeaningScan(listOf(hit), 0.5f, 0.04f, 1, 1f)
+        val gate = MeaningGate(query = "किराया वापसी")
+        assertFalse(gate.accepts(hit.score, hit.margin))
+        assertEquals(item, MeaningLane.resolve(scan, Repo(listOf(item)), MeaningRetriever.NONE,
+            null, true, gate).shown.single().item)
+    }
+
+    @Test
+    fun aShortCaptionMatchingOnlyTheSubjectDoesNotAnswerACompoundQuery() = runBlocking {
+        val caption = row("game", "Players playing basketball")
+        val rule = row("guide", "Basketball rules for junior teams")
+        val scan = MeaningScan(listOf(MeaningHit(caption.id, 0.81f, 0.07f), MeaningHit(rule.id, 0.77f, 0.06f)),
+            0.5f, 0.04f, 2, 1f)
+        val gate = MeaningGate(query = "basketball rules")
+        val repo = Repo(listOf(caption, rule))
+        assertTrue(MeaningLane.resolve(scan, repo, MeaningRetriever.NONE, { it != rule }, true, gate).shown.isEmpty())
+        assertEquals(rule, MeaningLane.resolve(scan, repo, MeaningRetriever.NONE, null, true, gate).shown.single().item)
+    }
+
+    @Test
+    fun aPeriodWithOnlySemanticEvidenceIsNotDropped() = runBlocking {
+        val today = vault.first().copy(timestamp = System.currentTimeMillis())
+        val meaning = Meaning(listOf(today.id to 0.81f))
+        val service = HybridSearchService(Repo(listOf(today)), NoEngine, BoostConfig(), meaning = meaning)
+        val result = service.retrieve(RetrievalRequest.forResultList("rent refund today"))
+        assertEquals(today.id, result.meaning!!.shown.single().item.id)
+        assertFalse(result.filterDropped)
+        assertEquals(1, meaning.calls)
+    }
+
+    /** Run tools/search-bench/semantic_scale.py first. Uses actual quantized vectors, not mocked scores. */
+    @Test
+    fun replayLargeSemanticIndex() = runBlocking {
+        val file = java.io.File("build/semantic-scale.bin")
+        org.junit.Assume.assumeTrue("Needs local text model and benchmark corpus", file.exists())
+        java.io.DataInputStream(file.inputStream().buffered()).use { input ->
+            fun string() = ByteArray(input.readInt()).also(input::readFully).decodeToString()
+            fun vector() = FloatArray(768) { input.readFloat() }
+            val anchorCount = input.readInt()
+            val size = input.readInt()
+            val background = input.readInt()
+            val count = input.readInt()
+            val anchors = List(anchorCount) { vector() }
+            val index = PhotoIndex(768, anchors)
+            val original = PhotoIndex(768, anchors)
+            val rows = List(size) { i ->
+                val id = i.toString()
+                val item = row(id, doc = string(), text = string())
+                val scale = input.readFloat()
+                val bytes = ByteArray(768).also(input::readFully)
+                index.put(id, bytes, scale)
+                if (i < size - background) original.put(id, bytes, scale)
+                item
+            }
+            val repo = Repo(rows)
+            val totals = sortedMapOf<String, IntArray>()
+            val semantic = setOf("paraphrase", "cross_language", "long_natural")
+            repeat(count) {
+                val slice = string()
+                val query = string()
+                val expected = string().split(' ').filter { it.isNotEmpty() }.toSet()
+                val q = vector()
+                val gate = MeaningGate(query = query)
+                for ((label, idx) in listOf("base" to original, "grown" to index)) {
+                    val found = idx.scanMatches(q, null, gate::candidate)
+                    val scan = MeaningScan(found.matches.map { MeaningHit(it.itemId, it.score, it.margin) },
+                        found.mean, found.deviation, found.count, 1f)
+                    val before = scan.hits.filter { gate.accepts(it.score, it.margin) }
+                        .sortedByDescending { it.score }.map { rows[it.rowId.toInt()].parentDocumentId }.distinct()
+                    val after = MeaningLane.resolve(scan, repo, MeaningRetriever.NONE, null, true, gate)
+                        .shown.map { it.item.parentDocumentId }
+                    if (label == "grown" && slice in semantic && after.take(5).none { it in expected }) {
+                        val rank = after.indexOfFirst { it in expected }
+                        println("miss ($slice, rank=${if (rank < 0) "hidden" else rank + 1}) $query")
+                    }
+                    val stats = totals.getOrPut("$label/$slice") { IntArray(7) }
+                    stats[0]++
+                    for ((n, ids) in listOf(before, after).withIndex()) {
+                        if (ids.firstOrNull() in expected) stats[1 + n * 3]++
+                        if (ids.take(5).any { it in expected }) stats[2 + n * 3]++
+                        if (ids.isNotEmpty()) stats[3 + n * 3]++
+                    }
+                }
+            }
+            println("rows=$size items=${rows.distinctBy { it.parentDocumentId }.size}")
+            println("count, before (top1, top5, nonempty), after (top1, top5, nonempty)")
+            totals.forEach { (name, counts) -> println("$name ${counts.toList()}") }
+            for (label in listOf("base", "grown")) {
+                val main = semantic.map { totals.getValue("$label/$it") }
+                val negative = totals.getValue("$label/no_answer")
+                assertTrue("$label top one", main.sumOf { it[4] } >= main.sumOf { it[1] })
+                assertTrue("$label top five", main.sumOf { it[5] } >= main.sumOf { it[2] })
+                assertTrue("$label no-answer", negative[6] <= negative[3])
+            }
+        }
     }
 }

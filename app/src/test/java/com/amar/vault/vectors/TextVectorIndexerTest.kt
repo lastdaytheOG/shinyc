@@ -80,6 +80,168 @@ class TextVectorIndexerTest {
 
     private suspend fun stored(): List<TextVector> = db.textVectorDao().allOf(space.textModelId)
 
+    private inner class Grouped(override val maxGroups: Int = 1, val before: suspend () -> Unit = {}) :
+        PassageSpace by space, PassageBatchEncoder {
+        val groups = mutableListOf<Int>()
+        val waves = mutableListOf<List<String>>()
+        val published = mutableListOf<String>()
+        var closed = 0
+        override fun close() { closed++ }
+        private val passages = mutableMapOf<IntArray, Pair<String?, String>>()
+        override fun batchEncoder(pending: Int) = this
+        override fun tokens(title: String?, text: String) =
+            IntArray(when {
+                text.startsWith("long") -> 49
+                text.startsWith("rare") -> 31
+                else -> 17 + text.last().code % 3
+            })
+                .also { passages[it] = title to text }
+        override suspend fun encodeGroups(groups: List<List<IntArray>>): List<FloatArray> {
+            assertTrue(groups.size in 1..maxGroups)
+            waves.add(groups.flatten().map { passages.getValue(it).second })
+            return groups.flatMap { encode(it) }
+        }
+        override suspend fun encode(rows: List<IntArray>): List<FloatArray> {
+            assertTrue(rows.all { it.size == rows.first().size })
+            assertTrue(rows.size == 1 || rows.first().size <= 48)
+            groups.add(rows.size)
+            before()
+            return rows.map { ids ->
+                val (title, text) = passages.getValue(ids)
+                space.embedPassage(title, text)
+            }
+        }
+        override fun putText(rowId: String, bytes: ByteArray, scale: Float, hash: String) {
+            published.add(rowId)
+            space.putText(rowId, bytes, scale, hash)
+        }
+    }
+
+    @Test
+    fun continuousBucketsCrossRefillsAndMapEveryResultToItsOwnId() = runBlocking {
+        val rare = setOf(510, 513, 580, 640)
+        val rows = List(660) { i ->
+            VaultItem(id = "p$i", uri = "content://media/$i", lang = "en",
+                ocrText = (if (i in rare) "rare" else "regular") + " receipt $i paid",
+                itemType = ItemType.SCREENSHOT, sourceFile = "Screenshot_$i.png", timestamp = 900L - i)
+        }
+        db.vaultDao().insertAll(rows)
+        val grouped = Grouped(maxGroups = 6)
+        assertEquals(0, TextVectorIndexer(db, grouped).run(1).remaining)
+        assertEquals(rows.map { it.id }, grouped.published)
+        assertTrue(grouped.waves.any { it.size == 24 })
+        assertTrue(rare.map { rows[it].ocrText } in grouped.waves)
+        assertEquals(rows.size, space.embedded)
+        val stored = stored().associateBy { it.rowId }
+        for (row in rows) {
+            val actual = stored.getValue(row.id)
+            val (bytes, scale) = PhotoVectors.quantize(space.embedPassage(null, row.ocrText))
+            assertTrue(bytes.contentEquals(actual.vector))
+            assertEquals(scale.toRawBits(), actual.scale.toRawBits())
+        }
+    }
+
+    @Test
+    fun mixedBatchesMatchSinglesAndKeepPriorityAcrossWindows() = runBlocking {
+        document("bill", pages = 2)
+        repeat(145) { picture("p$it", "Payment successful number $it") }
+        repeat(4) { picture("l$it", "long sequence number $it") }
+        picture("duplicate", "Payment successful number 70")
+        val dao = db.textVectorDao()
+        val order = dao.pendingIds(space.textModelId, 2, TextPassages.MIN_CHARS)
+        val grouped = Grouped()
+        val indexer = TextVectorIndexer(db, grouped)
+        assertEquals(19, indexer.run(2, maxRows = 19).embedded)
+        assertEquals(order.take(19), grouped.published)
+        assertEquals(0, indexer.run(2).remaining)
+        assertEquals(order, grouped.published)
+        assertTrue(4 in grouped.groups)
+        assertTrue(1 in grouped.groups)
+        assertEquals(order.size - 1, space.embedded)
+        val byId = dao.rows(order).associateBy { it.id }
+        for (v in stored()) {
+            val row = byId.getValue(v.rowId)
+            val expected = space.embedPassage(TextPassages.title(row), TextPassages.text(row))
+            val (bytes, scale) = PhotoVectors.quantize(expected)
+            assertEquals(TextPassages.hash(row), v.textHash)
+            assertTrue(bytes.contentEquals(v.vector))
+            assertEquals(scale.toRawBits(), v.scale.toRawBits())
+        }
+    }
+
+    @Test
+    fun interruptedBatchResumesWithoutPublishingSpeculativeRows() = runBlocking {
+        repeat(12) { picture("p$it", "Invoice number $it paid") }
+        val grouped = Grouped()
+        val indexer = TextVectorIndexer(db, grouped)
+        val first = indexer.run(1, shouldStop = { grouped.groups.isNotEmpty() })
+        assertEquals(1, first.embedded)
+        assertEquals(11, first.remaining)
+        assertEquals(1, grouped.closed)
+        assertEquals(1, stored().size)
+        assertEquals(0, indexer.run(1).remaining)
+        assertEquals(12, grouped.published.distinct().size)
+        assertEquals(2, grouped.closed)
+        assertEquals(12, space.embedded)
+    }
+
+    @Test
+    fun sessionReleaseKeepsBatchPendingForANewEncoder() = runBlocking {
+        repeat(4) { picture("p$it", "Invoice number $it paid") }
+        val released = object : PassageSpace by space {
+            override fun batchEncoder(pending: Int) = object : PassageBatchEncoder {
+                override fun tokens(title: String?, text: String) = intArrayOf(1, 2)
+                override suspend fun encode(rows: List<IntArray>): List<FloatArray>? = null
+            }
+        }
+        assertEquals(4, TextVectorIndexer(db, released).run(1).remaining)
+        assertTrue(stored().isEmpty())
+        assertEquals(0, TextVectorIndexer(db, Grouped()).run(1).remaining)
+    }
+
+    @Test
+    fun editDuringGroupInferenceLeavesOnlyThatRowPending() = runBlocking {
+        repeat(4) { picture("p$it", "Invoice number $it paid") }
+        val grouped = Grouped { picture("p2", "Invoice number 2 replacement") }
+        assertEquals(1, TextVectorIndexer(db, grouped).run(1).remaining)
+        assertEquals(listOf(4), grouped.groups)
+        assertEquals(setOf("p0", "p1", "p3"), grouped.published.toSet())
+        assertEquals(0, TextVectorIndexer(db, space).run(1).remaining)
+    }
+
+    @Test
+    fun exactInputsShareInferenceButNeverRowIdsOrDifferentTitles() = runBlocking {
+        document("a", 1, 1)
+        document("b", 1, 1)
+        repeat(40) { picture("p$it", "Invoice number 345678 कुल शुल्क") }
+        picture("other", "Invoice number 345679 कुल शुल्क")
+        val pass = TextVectorIndexer(db, space).run(tier = 1)
+        assertEquals(43, pass.embedded)
+        assertEquals(4, space.embedded)
+        val rows = stored().associateBy { it.rowId }
+        assertEquals(43, rows.size)
+        assertTrue(rows.getValue("p0").vector.contentEquals(rows.getValue("p39").vector))
+        assertFalse(rows.getValue("p0").vector.contentEquals(rows.getValue("other").vector))
+        assertFalse(rows.getValue("a_chunk0").vector.contentEquals(rows.getValue("b_chunk0").vector))
+    }
+
+    @Test
+    fun aChangeDuringInferenceCannotPublishTheOldVector() = runBlocking {
+        picture("p", "The old invoice is being processed")
+        val racing = object : PassageSpace by space {
+            override suspend fun embedPassage(title: String?, text: String, maxTokens: Int): FloatArray {
+                picture("p", "The replacement invoice is here")
+                return space.embedPassage(title, text, maxTokens)
+            }
+        }
+        val pass = TextVectorIndexer(db, racing).run(1, audit = false)
+        assertEquals(1, pass.remaining)
+        assertEquals(0, space.index.size)
+        assertTrue(stored().isEmpty())
+        assertEquals(0, TextVectorIndexer(db, space).run(1, audit = false).remaining)
+        assertEquals(TextPassages.hash(null, "The replacement invoice is here"), stored().single().textHash)
+    }
+
     @Test
     fun everyRowGetsAVectorWithTheHashOfItsText() = runBlocking {
         document("d1", pages = 3)
@@ -109,6 +271,18 @@ class TextVectorIndexerTest {
     }
 
     @Test
+    fun aRowHeldForADeeperReadIsLeftOutAndPickedUpByTheNextPass() = runBlocking {
+        listOf("a", "b", "c").forEach { picture(it, "statement for account $it with some words") }
+        val first = TextVectorIndexer(db, space).run(1, hold = setOf("b", "not stored"))
+        assertEquals(listOf(2, 0, 1), listOf(first.embedded, first.remaining, first.held))
+        assertEquals(setOf("a", "c"), stored().map { it.rowId }.toSet())
+        val next = TextVectorIndexer(db, space).run(1)
+        assertEquals(listOf(1, 0, 0), listOf(next.embedded, next.remaining, next.held))
+        assertEquals(setOf("a", "b", "c"), stored().map { it.rowId }.toSet())
+        assertEquals(3, space.embedded)
+    }
+
+    @Test
     fun aRunCutShortCarriesOnWithNothingMissingAndNothingTwice() = runBlocking {
         document("d1", pages = 4)
         var stopAfter = 3
@@ -121,6 +295,22 @@ class TextVectorIndexerTest {
         assertEquals(8, vectors.size)
         assertEquals(8, vectors.map { it.rowId }.toSet().size)
         assertEquals("tier 2 reached", 2, db.coverageDao().get("d1")!!.tier)
+    }
+
+    @Test
+    fun aDeferredReadKeepsTheVectorOnlyWhenAllTextStillMatches() = runBlocking {
+        picture("s1", "Receipt INR 1122 merchant 12345")
+        TextVectorIndexer(db, space).run(1)
+        val before = stored().single()
+        val item = db.vaultDao().getByIds(listOf("s1")).single()
+        val persister = IndexPersister(db)
+        persister.persistImageShell(item.copy(tags = "receipt"), keepMatchingVector = true)
+        assertEquals(before, stored().single())
+        assertEquals(0, TextVectorIndexer(db, space).run(1, audit = false).embedded)
+        persister.persistImageShell(item.copy(ocrText = "Receipt INR 1123 merchant 12345"), keepMatchingVector = true)
+        assertTrue(stored().isEmpty())
+        assertEquals(1, TextVectorIndexer(db, space).run(1, audit = false).embedded)
+        assertFalse(before.textHash == stored().single().textHash)
     }
 
     @Test

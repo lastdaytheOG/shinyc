@@ -63,6 +63,31 @@ class DeeperReadsTest {
     }
 
     @Test
+    fun upgradesAPlainListAndDiscardsAnInterruptedRemoval() {
+        file().writeText("old-a\nold-b")
+        val first = DeeperReads(file())
+        first.mark("old-a", false)
+        first.mark("new", true)
+        file().appendText("\n\t-old-b")
+        val next = DeeperReads(file())
+        assertEquals(listOf("old-b", "new"), next.waiting())
+        next.mark("last", true)
+        assertEquals(listOf("old-b", "new", "last"), DeeperReads(file()).waiting())
+    }
+
+    @Test
+    fun compactionPreservesInsertionOrderAcrossRestarts() {
+        val reads = DeeperReads(file())
+        repeat(800) { reads.mark("screen$it", true) }
+        repeat(600) { reads.mark("screen$it", false) }
+        repeat(100) { reads.mark("screen$it", true) }
+        val expected = ((600 until 800) + (0 until 100)).map { "screen$it" }
+        assertEquals(expected, DeeperReads(file()).waiting())
+        expected.forEach { reads.mark(it, false) }
+        assertEquals(0L, file().length())
+    }
+
+    @Test
     fun withoutAFileNothingIsWaiting() {
         assertEquals(0, DeeperReads(file()).size())
     }

@@ -72,10 +72,17 @@ internal class QueryWord private constructor(val typed: String, private val phra
          * line break or a hyphen ("one-time password"); nothing else. Taken a word at a time,
          * such a meaning listed every page that says "one" or "time".
          */
-        fun phrase(loweredPhrase: String): QueryWord {
+        fun phrase(loweredPhrase: String): QueryWord = phrasePattern(loweredPhrase, "")
+
+        /** Require both boundaries, allowing OCR line breaks and hyphens between words. */
+        fun exactPhrase(loweredPhrase: String): QueryWord =
+            if (' ' !in loweredPhrase) QueryWord(loweredPhrase)
+            else phrasePattern(loweredPhrase, "(?![\\p{L}\\p{M}\\p{N}])")
+
+        private fun phrasePattern(loweredPhrase: String, end: String): QueryWord {
             val words = loweredPhrase.trim().split(WHITESPACE).filter { it.isNotEmpty() }
             val pattern = words.joinToString("[\\s\\-]+") { Regex.escape(it) }
-            return QueryWord(words.joinToString(" "), Regex("(?<![\\p{L}\\p{M}\\p{N}])$pattern"))
+            return QueryWord(words.joinToString(" "), Regex("(?<![\\p{L}\\p{M}\\p{N}])$pattern$end"))
         }
 
         /** The words of [loweredQuery], in the order typed. */

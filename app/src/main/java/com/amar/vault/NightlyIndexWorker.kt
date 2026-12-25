@@ -40,7 +40,9 @@ class NightlyIndexWorker @dagger.assisted.AssistedInject constructor(
                 if (candidates.isEmpty()) return@withContext Result.success()
 
                 val policy: BatchPolicy = com.amar.vault.indexing.MemoryAwareBatchPolicy(applicationContext)
-                engine.process(
+                com.amar.vault.indexing.ScanNow.during(
+                    after = { com.amar.vault.vectors.TextVectorWorker.changed(applicationContext) },
+                ) { engine.process(
                     candidates = candidates,
                     policy = policy,
                     isActive = { cancelSignal.isActive },
@@ -56,7 +58,7 @@ class NightlyIndexWorker @dagger.assisted.AssistedInject constructor(
                             bmp?.recycle(); bmp = null
                         }
                     },
-                )
+                ) }
 
                 // Save last indexed timestamp
                 saveLastIndexedTime(applicationContext)

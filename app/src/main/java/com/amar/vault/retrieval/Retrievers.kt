@@ -2,7 +2,7 @@ package com.amar.vault.retrieval
 
 import com.amar.vault.VaultDatabase
 import com.amar.vault.VaultLog
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CancellationException
 
 /**
  * Lexical (keyword) recall capability. Wraps the native BM25 engine, and — for the
@@ -38,7 +38,9 @@ class DefaultLexicalRetriever(
 
     override suspend fun fts(query: String, limit: Int): List<String> = try {
         // FTS4 MATCH; guarded because raw queries can contain characters FTS rejects.
-        db.vaultDao().searchFts(query).first().map { it.id }.take(limit)
+        db.vaultDao().searchFtsIds(query, limit)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         VaultLog.d("LexicalRetriever", "FTS skipped: ${e.message}")
         emptyList()

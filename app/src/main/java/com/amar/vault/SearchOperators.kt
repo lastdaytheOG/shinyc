@@ -6,8 +6,8 @@ import java.util.Calendar
  * Parsed advanced-search operators extracted from a raw query.
  *
  * This is a thin, additive pre-parser for `key:value` operator syntax — a form `QueryPlanner`
- * does NOT handle (it matches free words, not operators). Operators are applied as a post-filter
- * over the EXISTING search results (existing itemType/timestamp/OCR/metadata); they never replace
+ * does NOT handle (it matches free words, not operators). Operators narrow the eligible items
+ * before the result limit is applied (existing itemType/timestamp/OCR/metadata). They never replace
  * the retrieval engine, ranking, or fusion. When no operators are present, [hasAny] is false and
  * callers must behave exactly as before.
  */

@@ -93,8 +93,10 @@ class AutoTagUpkeep(private val db: VaultDatabase, context: Context) {
             if (write && different.isNotEmpty()) {
                 db.withTransaction {
                     for ((id, newText, tags) in different) {
-                        if (newText != null) db.vaultDao().setTextAndTags(id, newText, tags)
-                        else db.vaultDao().setTags(listOf(id), tags)
+                        if (newText != null) {
+                            db.vaultDao().setTextAndTags(id, newText, tags)
+                            db.textVectorDao().deleteRows(listOf(id))
+                        } else db.vaultDao().setTags(listOf(id), tags)
                     }
                 }
                 onRetagged(different.map { it.first })

@@ -292,7 +292,7 @@ class DocumentIndexer private constructor(private val context: Context) {
 
             // commit-then-index: feed BM25 only after the rows are durably committed.
             // BM25 addDocument is idempotent (re-indexes an existing id), so repairs are safe.
-            // No embedding — documents use BM25 + substring search (embedding is query-time only).
+            // The semantic worker is signalled after the searchable document commits.
             val entries = chunkItems.map { item ->
                 com.amar.vault.indexing.IndexEntry(
                     id = item.id, text = com.amar.vault.retrieval.KeywordText.of(item),
@@ -320,7 +320,8 @@ class DocumentIndexer private constructor(private val context: Context) {
             val elapsed = System.currentTimeMillis() - startMs
             IndexMetrics.recordDuration(IndexMetrics.Timing.DOC_INDEX_TOTAL, elapsed)
             prof?.let { IndexingProfiler.publish(it.build(elapsed, "success")) }
-            Log.d(TAG, "Indexed $fileName: ${pagedChunks.size} chunks in ${elapsed}ms (BM25 only, no embedding)")
+            Log.d(TAG, "Indexed $fileName: ${pagedChunks.size} chunks in ${elapsed}ms (vectors deferred)")
+            com.amar.vault.vectors.TextVectorWorker.changed(context)
             return IndexResult.Success(fileName, pagedChunks.size, elapsed)
 
         } catch (ce: CancellationException) { throw ce }
@@ -471,6 +472,7 @@ class DocumentIndexer private constructor(private val context: Context) {
         IndexMetrics.recordDuration(IndexMetrics.Timing.DOC_INDEX_TOTAL, elapsed)
         prof?.let { IndexingProfiler.publish(it.build(elapsed, "success")) }
         Log.d(TAG, "Progressively indexed $fileName: $committed chunks in ${elapsed}ms (searchable page-by-page)")
+        com.amar.vault.vectors.TextVectorWorker.changed(context)
         return IndexResult.Success(fileName, committed, elapsed)
     }
 

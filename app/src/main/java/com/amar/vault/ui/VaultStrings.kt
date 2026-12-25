@@ -132,8 +132,8 @@ object VaultStrings {
     }
 
     fun meaningNote(lang: AppLanguage) = when (lang) {
-        AppLanguage.HINDI -> "इनमें आपके शब्द नहीं हैं; ये उसी बात के बारे में हैं।"
-        else -> "These don't contain your words; they are about the same thing."
+        AppLanguage.HINDI -> "इनका विषय आपकी खोज से मिलता-जुलता हो सकता है।"
+        else -> "These items may be about the same topic, even if the wording differs."
     }
 
     fun nothingYet(lang: AppLanguage, percent: Int) = when (lang) {

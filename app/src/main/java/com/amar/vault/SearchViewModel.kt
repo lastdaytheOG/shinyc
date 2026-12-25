@@ -284,7 +284,6 @@ class SearchViewModel @Inject constructor(
                 readingNote.value = null
                 photoMatches.value = emptyList()
                 possiblePhotoMatches.value = emptyList()
-            meaningMatches.value = emptyList()
                 meaningMatches.value = emptyList()
                 emit(emptyList())
                 return@transformLatest
@@ -311,20 +310,13 @@ class SearchViewModel @Inject constructor(
                 // abbreviation stands for when that is what the page says.
                 val queryWords = queryWordsOf(effectiveQuery) +
                     AcronymDictionary.analyze(request.query, request.plainAbbreviations).meanings
-                // The chip is asked inside the engine, before its caps: filtered afterwards, a
-                // vault with more documents than the list is long would show no images at all.
-                val only: ((VaultItem) -> Boolean)? = if (chip == SearchFilter.ALL) null else { item ->
-                    SearchFilter.accepts(chip, item)
-                }
-                // Operators refine (narrow) the ranked results — never re-rank or bypass.
-                // How many results the filters written into the query hide, when they hide all.
-                var hiddenByFilters = 0
-                suspend fun toRows(items: List<VaultItem>, hindi: List<String> = emptyList()): List<SearchHit> {
-                    val kept = if (ops.hasAny) applyOperators(items, ops) else items
-                    hiddenByFilters = if (kept.isEmpty() && items.isNotEmpty())
-                        oneCardPerDocument(items, queryWords, hindi).size else 0
-                    return withContext(Dispatchers.Default) { oneCardPerDocument(kept, queryWords, hindi) }
-                }
+                // Resolve metadata once. Apply both chips and typed operators inside retrieval,
+                // before a busy category or a long PDF can fill the result list.
+                val operator = if (ops.hasAny) operatorPredicate(ops) else null
+                val only: ((VaultItem) -> Boolean)? = if (chip == SearchFilter.ALL && operator == null) null
+                else { item -> SearchFilter.accepts(chip, item) && (operator == null || operator(item)) }
+                suspend fun toRows(items: List<VaultItem>, hindi: List<String> = emptyList()) =
+                    withContext(Dispatchers.Default) { oneCardPerDocument(items, queryWords, hindi) }
                 if (effectiveQuery.isBlank()) {
                     // Operator-only query (e.g. "type:pdf"): no free-text to rank — nothing for the
                     // retrieval engine to score, so browse the SAME Room source of truth the engine
@@ -351,15 +343,10 @@ class SearchViewModel @Inject constructor(
                                 found = update.result.photos.any { !it.possible } ||
                                     (update.result.items.isNotEmpty() && !update.result.similarSpellingsOnly),
                             )
-                            // Photos come with the last stage only: the photo model is the slow part.
-                            // Filters written into the query narrow them as they narrow the list.
-                            val surePhotoRows = update.result.photos.filterNot { it.possible }.map { it.item }
-                            val possiblePhotoRows = update.result.photos.filter { it.possible }.map { it.item }
-                            photoMatches.value = if (ops.hasAny) applyOperators(surePhotoRows, ops) else surePhotoRows
-                            possiblePhotoMatches.value = if (ops.hasAny) applyOperators(possiblePhotoRows, ops) else possiblePhotoRows
-                            val meaningRows = update.result.meaning?.shown?.map { it.item }.orEmpty()
-                            val keptMeaning = if (ops.hasAny) applyOperators(meaningRows, ops) else meaningRows
-                            meaningMatches.value = keptMeaning.map { row ->
+                            photoMatches.value = update.result.photos.filterNot { it.possible }.map { it.item }
+                            possiblePhotoMatches.value = update.result.photos.filter { it.possible }.map { it.item }
+                            meaningMatches.value = update.result.meaning?.shown.orEmpty().map { match ->
+                                val row = match.item
                                 SearchHit(row, page = row.pdfPage, excerpt = com.amar.vault.vectors.Sensitive.mask(row.ocrText.replace(Regex("\\s+"), " ").trim()).take(180))
                             }
                             meaningFirst.value = update.result.groups.firstOrNull()?.kind == com.amar.vault.retrieval.EvidenceKind.MEANING
@@ -370,7 +357,8 @@ class SearchViewModel @Inject constructor(
                             understood.value = ops.understood + (read - dropped.toSet()) + meanings
                             readingNote.value = when {
                                 dropped.isNotEmpty() -> ReadingWords.droppedBecauseEmpty(dropped)
-                                hiddenByFilters > 0 -> ReadingWords.hiddenByFilters(hiddenByFilters, ops.understood)
+                                ops.hasAny && rows.isEmpty() && update.result.photos.isEmpty() && meaningMatches.value.isEmpty() ->
+                                    "No matches with these filters. Tap a filter to remove it."
                                 else -> null
                             }
                         }
@@ -395,16 +383,8 @@ class SearchViewModel @Inject constructor(
         .map { hits -> hits.map(SearchHit::row) }
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
-    /**
-     * Post-filters existing ranked results by parsed operators. Item-field operators (type/ext,
-     * before/after, has:ocr, source) filter on existing VaultItem fields; metadata operators
-     * (entity, category) resolve to an id allow-set via the EXISTING metadata DAO. No ranking,
-     * fusion, retrieval, or index is touched — this only narrows the already-ranked list.
-     */
-    private suspend fun applyOperators(
-        items: List<VaultItem>,
-        ops: ParsedOperators
-    ): List<VaultItem> = withContext(Dispatchers.IO) {
+    /** Field checks are local. Entity and category lookups build a shared allow-list. */
+    private suspend fun operatorPredicate(ops: ParsedOperators): (VaultItem) -> Boolean = withContext(Dispatchers.IO) {
         val metaDao = db.vaultMetadataDao()
 
         var allow: Set<String>? = null
@@ -431,7 +411,7 @@ class SearchViewModel @Inject constructor(
         }
 
         val a = allow
-        items.filter { item ->
+        { item: VaultItem ->
             (ops.itemTypes.isEmpty() || item.itemType in ops.itemTypes) &&
                 (ops.after == null || item.timestamp >= ops.after) &&
                 (ops.before == null || item.timestamp < ops.before) &&

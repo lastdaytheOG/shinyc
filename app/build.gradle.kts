@@ -27,7 +27,16 @@ val slimApk: Boolean = providers.gradleProperty("slimApk").isPresent
 val phoneApk: Boolean = slimApk || providers.gradleProperty("phoneApk").isPresent
 val benchApp: Boolean = providers.gradleProperty("benchApp").isPresent
 val photoSearchModels: Boolean = providers.gradleProperty("photoSearchModels").isPresent
+// The native Q4 graph is opt-in until verified against the actual target CPU.
+val sharedQ4 = providers.gradleProperty("sharedQ4").isPresent
 val abiOnly: String? = providers.gradleProperty("abiOnly").orNull ?: if (phoneApk) "arm64-v8a" else null
+if (sharedQ4) {
+    require(abiOnly == "arm64-v8a" && !slimApk) { "Shared Q4 needs -PphoneApk and the model runtime" }
+    require(rootProject.file("build/ort-native/onnxruntime_c_api.h").isFile &&
+        file("build/shared-q4/assets/photo-search").isDirectory) {
+        "Run python tools/index-bench/prepare_tiles.py --headers before building -PsharedQ4"
+    }
+}
 
 android {
     namespace = "com.amar.vault"
@@ -43,6 +52,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Whether photo search's engine (ONNX Runtime) is in this APK: kept so downloaded models run.
         buildConfigField("boolean", "PHOTO_ENGINE", "true")
+        buildConfigField("boolean", "SHARED_Q4", sharedQ4.toString())
 
         externalNativeBuild {
             cmake {
@@ -52,6 +62,7 @@ android {
                 // block instead of here.
                 cppFlags += "-std=c++17 -O3"
                 arguments += "-DANDROID_STL=c++_shared"
+                arguments += "-DVAULT_SHARED_Q4=" + if (sharedQ4) "ON" else "OFF"
             }
         }
 
@@ -104,6 +115,7 @@ android {
     }
 
     sourceSets.getByName("main").assets.srcDir("src/main/hinglish-assets")
+    if (sharedQ4) sourceSets.getByName("main").assets.srcDir("build/shared-q4/assets")
     if (photoSearchModels) {
         sourceSets.getByName("main").assets.srcDir("../tools/visual-search/models/apk")
     }
